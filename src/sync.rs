@@ -41,6 +41,7 @@ pub struct SyncCtx {
     pub once: bool,
     pub force: bool,
     pub last_activity: Instant,
+    pub ignore: util::IgnoreRules,
     _lock: File,
 }
 
@@ -104,6 +105,7 @@ impl SyncCtx {
             }
             debug!("relay battery: {}/{} ttl={}s", remaining.unwrap_or(0.0), max.unwrap_or(0.0), ttl);
         }
+        let ignore = util::IgnoreRules::load(&folder)?;
         Ok(Self {
             folder,
             config,
@@ -118,6 +120,7 @@ impl SyncCtx {
             once,
             force,
             last_activity: Instant::now(),
+            ignore,
             _lock: lock,
         })
     }
@@ -164,14 +167,21 @@ impl SyncCtx {
         self.folder.join(util::decode_rel_path(rel))
     }
 
+    fn is_ignored_rel(&self, rel: &str, is_dir: bool) -> bool {
+        let path = util::decode_rel_path(rel);
+        self.ignore.is_ignored(&path, is_dir)
+    }
+
     fn scan_and_publish(&mut self) -> Result<bool> {
+        self.ignore = util::IgnoreRules::load(&self.folder)?;
         let mut published = false;
         let mut seen_files: HashSet<String> = HashSet::new();
         let mut seen_dirs: HashSet<String> = HashSet::new();
         let folder = self.folder.clone();
+        let ignore_rules = self.ignore.clone();
         // Paths we deliberately do not touch: nested syncku roots. Their
         // contents are owned by another instance and must not be deleted here.
-        let ignored: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let nested_roots: RefCell<Vec<String>> = RefCell::new(Vec::new());
 
         let walker = WalkDir::new(&folder)
             .follow_links(false)
@@ -180,6 +190,12 @@ impl SyncCtx {
                 if entry.depth() == 0 {
                     return true;
                 }
+                if let Ok(rel) = entry.path().strip_prefix(&folder) {
+                    if ignore_rules.is_ignored(rel, entry.file_type().is_dir()) {
+                        debug!("ignoring {}", rel.display());
+                        return false;
+                    }
+                }
                 if entry.file_type().is_dir() {
                     let name = entry.file_name().to_string_lossy();
                     if name == ".syncku" {
@@ -187,7 +203,7 @@ impl SyncCtx {
                     }
                     if entry.path().join(crate::config::CONFIG_NAME).exists() {
                         if let Ok(rel) = entry.path().strip_prefix(&folder) {
-                            ignored.borrow_mut().push(util::encode_rel_path(rel));
+                            nested_roots.borrow_mut().push(util::encode_rel_path(rel));
                         }
                         debug!("skipping nested root {}", entry.path().display());
                         return false;
@@ -259,12 +275,16 @@ impl SyncCtx {
             }
         }
 
-        let ignored = ignored.into_inner();
+        let nested_roots = nested_roots.into_inner();
         let missing_files: Vec<String> = self
             .state
             .files
             .keys()
-            .filter(|key| !seen_files.contains(*key) && !under_prefix(key, &ignored))
+            .filter(|key| {
+                !seen_files.contains(*key)
+                    && !under_prefix(key, &nested_roots)
+                    && !self.is_ignored_rel(key, false)
+            })
             .cloned()
             .collect();
         for rel in missing_files {
@@ -279,7 +299,11 @@ impl SyncCtx {
             .state
             .dirs
             .iter()
-            .filter(|key| !seen_dirs.contains(*key) && !under_prefix(key, &ignored))
+            .filter(|key| {
+                !seen_dirs.contains(*key)
+                    && !under_prefix(key, &nested_roots)
+                    && !self.is_ignored_rel(key, true)
+            })
             .cloned()
             .collect();
         for rel in missing_dirs {
@@ -530,6 +554,7 @@ impl SyncCtx {
     }
 
     fn pull(&mut self) -> Result<bool> {
+        self.ignore = util::IgnoreRules::load(&self.folder)?;
         let previous_last = self.state.last_created_at;
         let since = previous_last.saturating_sub(1);
         let mut max_created = previous_last;
@@ -621,7 +646,7 @@ impl SyncCtx {
             .collect();
         let mut changed = false;
         for (path, p) in pending {
-            if self.pending_is_stale(&path, &p) {
+            if self.is_ignored_rel(&path, false) || self.pending_is_stale(&path, &p) {
                 self.state.pending.remove(&path);
                 let partial =
                     State::partial_dir(&self.folder).join(format!("{}.part", p.hash));
@@ -707,6 +732,9 @@ impl SyncCtx {
             .context("file event missing path")?;
         if !safe_event_path(path) {
             bail!("unsafe path in file event: {}", path);
+        }
+        if self.is_ignored_rel(path, false) {
+            return Ok(());
         }
         let file_hash = data
             .get("fh")
@@ -1058,6 +1086,9 @@ impl SyncCtx {
         if !safe_event_path(path) {
             bail!("unsafe path in delete event: {}", path);
         }
+        if self.is_ignored_rel(path, false) {
+            return Ok(());
+        }
         let mtime = data
             .get("m")
             .and_then(|v| v.as_i64())
@@ -1106,6 +1137,9 @@ impl SyncCtx {
         if !safe_event_path(path) {
             bail!("unsafe path in repair event: {}", path);
         }
+        if self.is_ignored_rel(path, false) {
+            return Ok(());
+        }
         let file_hash = data
             .get("fh")
             .and_then(|v| v.as_str())
@@ -1137,6 +1171,9 @@ impl SyncCtx {
             .context("dir event missing path")?;
         if !safe_event_path(path) {
             bail!("unsafe path in dir event: {}", path);
+        }
+        if self.is_ignored_rel(path, true) {
+            return Ok(());
         }
         let mtime = data
             .get("m")
@@ -1178,6 +1215,9 @@ impl SyncCtx {
             .context("dir delete event missing path")?;
         if !safe_event_path(path) {
             bail!("unsafe path in dir delete event: {}", path);
+        }
+        if self.is_ignored_rel(path, true) {
+            return Ok(());
         }
         let mtime = data
             .get("m")

@@ -170,6 +170,25 @@ repair. Use `--forever` (or `idle_timeout_secs: 0`) to run continuously.
 - `.syncku-tmp-*` temporary files
 - any subdirectory that itself contains `syncku.json` (a nested sync root)
 - symlinks
+- paths matched by `.synckuignore` (see below)
+
+## Ignoring files
+
+Place a `.synckuignore` file in the sync root to exclude files from sync.
+It uses gitignore-style patterns (one per line, `#` comments, `!` negation,
+trailing `/` for directories):
+
+```gitignore
+# build output
+target/
+node_modules/
+*.log
+!important.log
+```
+
+Rules are reloaded on each scan/pull cycle. Ignored paths are not published and
+remote events for ignored paths are skipped locally. The `.synckuignore` file
+itself is a normal file and can be synced like any other file.
 
 ## Relay notes
 

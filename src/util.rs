@@ -1,10 +1,49 @@
 use anyhow::{Context, Result};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rand::Rng;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub const CHUNK_SIZE: usize = 64 * 1024;
+pub const IGNORE_NAME: &str = ".synckuignore";
+
+#[derive(Clone)]
+pub struct IgnoreRules {
+    matcher: Option<Gitignore>,
+}
+
+impl IgnoreRules {
+    pub fn empty() -> Self {
+        Self { matcher: None }
+    }
+
+    pub fn load(folder: &Path) -> Result<Self> {
+        let path = folder.join(IGNORE_NAME);
+        if !path.exists() {
+            return Ok(Self::empty());
+        }
+        let mut builder = GitignoreBuilder::new(folder);
+        if let Some(err) = builder.add(&path) {
+            return Err(anyhow::anyhow!("parse {}: {}", path.display(), err));
+        }
+        let matcher = builder
+            .build()
+            .map_err(|e| anyhow::anyhow!("build ignore rules: {}", e))?;
+        Ok(Self {
+            matcher: Some(matcher),
+        })
+    }
+
+    pub fn is_ignored(&self, rel: &Path, is_dir: bool) -> bool {
+        let Some(matcher) = &self.matcher else {
+            return false;
+        };
+        matcher
+            .matched_path_or_any_parents(rel, is_dir)
+            .is_ignore()
+    }
+}
 
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -186,5 +225,23 @@ mod tests {
         assert!(is_skipped_rel(Path::new("a/.syncku/machine.json")));
         assert!(is_skipped_rel(Path::new("a/.syncku-tmp-123")));
         assert!(!is_skipped_rel(Path::new("a/normal.txt")));
+    }
+
+    #[test]
+    fn ignore_rules_match_gitignore_patterns() {
+        let dir = std::env::temp_dir().join(format!("syncku-ignore-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(IGNORE_NAME),
+            "*.log\nbuild/\n!important.log\n",
+        )
+        .unwrap();
+        let rules = IgnoreRules::load(&dir).unwrap();
+        assert!(rules.is_ignored(Path::new("error.log"), false));
+        assert!(!rules.is_ignored(Path::new("important.log"), false));
+        assert!(rules.is_ignored(Path::new("build"), true));
+        assert!(rules.is_ignored(Path::new("build/out.bin"), false));
+        assert!(!rules.is_ignored(Path::new("src/main.rs"), false));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
