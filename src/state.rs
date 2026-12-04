@@ -1,0 +1,96 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::util::write_atomic;
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct State {
+    #[serde(default)]
+    pub last_created_at: i64,
+    #[serde(default)]
+    pub files: HashMap<String, FileState>,
+    #[serde(default)]
+    pub tombstones: HashMap<String, Tombstone>,
+    #[serde(default)]
+    pub dirs: HashSet<String>,
+    #[serde(default)]
+    pub pending: HashMap<String, PendingFile>,
+    #[serde(default)]
+    pub pending_dir_deletes: HashSet<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct FileState {
+    pub size: u64,
+    pub mtime: i64,
+    #[serde(default)]
+    pub mtime_ns: i64,
+    pub hash: String,
+    pub chunks: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Tombstone {
+    pub mtime: i64,
+    pub tag: String,
+}
+
+/// A file whose file event arrived but whose chunks are not all available yet.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PendingFile {
+    pub hash: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub total: u32,
+    #[serde(default)]
+    pub have: Vec<u32>,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub last_repair_at: i64,
+}
+
+impl State {
+    pub fn dir(folder: &Path) -> PathBuf {
+        folder.join(".syncku")
+    }
+
+    pub fn path(folder: &Path) -> PathBuf {
+        Self::dir(folder).join("state.json")
+    }
+
+    pub fn partial_dir(folder: &Path) -> PathBuf {
+        Self::dir(folder).join("partial")
+    }
+
+    pub fn lock_path(folder: &Path) -> PathBuf {
+        Self::dir(folder).join("lock")
+    }
+
+    pub fn load(folder: &Path) -> Result<Self> {
+        let path = Self::path(folder);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        let state: State = serde_json::from_str(&raw)
+            .with_context(|| format!("parse {}", path.display()))?;
+        Ok(state)
+    }
+
+    pub fn save(&self, folder: &Path) -> Result<()> {
+        let path = Self::path(folder);
+        let raw = serde_json::to_string(self)?;
+        write_atomic(&path, raw.as_bytes(), Some(0o600))
+    }
+
+    pub fn prepare_dirs(folder: &Path) -> Result<()> {
+        fs::create_dir_all(Self::dir(folder))?;
+        fs::create_dir_all(Self::partial_dir(folder))?;
+        Ok(())
+    }
+}

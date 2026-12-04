@@ -1,0 +1,1324 @@
+use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use fs2::FileExt;
+use log::{debug, info, warn};
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use walkdir::WalkDir;
+
+use crate::config::{Config, Machine};
+use crate::crypto;
+use crate::event;
+use crate::rabta::Rabta;
+use crate::state::{FileState, PendingFile, State, Tombstone};
+use crate::util::{self, CHUNK_SIZE};
+
+const PULL_PAGE: u32 = 100;
+// Chunk events carry ~87 KB of base64 each, so keep pages small to bound RAM.
+const CHUNK_PAGE: u32 = 10;
+const MAX_PAGES: u32 = 100_000;
+// Ask online peers to re-publish missing chunks at most this often.
+const REPAIR_INTERVAL: i64 = 600;
+
+pub struct SyncCtx {
+    pub folder: PathBuf,
+    pub config: Config,
+    pub machine: Machine,
+    pub state: State,
+    pub rabta: Rabta,
+    pub signing: SigningKey,
+    pub verifying: VerifyingKey,
+    pub ttl: i64,
+    pub idle_timeout: Duration,
+    pub forever: bool,
+    pub once: bool,
+    pub force: bool,
+    pub last_activity: Instant,
+    _lock: File,
+}
+
+impl SyncCtx {
+    pub fn new(
+        folder: PathBuf,
+        config: Config,
+        machine: Machine,
+        idle_timeout: Duration,
+        forever: bool,
+        once: bool,
+        force: bool,
+    ) -> Result<Self> {
+        State::prepare_dirs(&folder)?;
+        let lock_path = State::lock_path(&folder);
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        if lock.try_lock_exclusive().is_err() {
+            bail!(
+                "another syncku instance is already running in {}",
+                folder.display()
+            );
+        }
+        let state = State::load(&folder)?;
+        let signing = config.signing_key()?;
+        let verifying = config.public_key()?;
+        let rabta = Rabta::new(&config.relay_base(), &config.owner());
+        if let Ok(health) = rabta.health() {
+            info!("relay health: {}", health);
+        }
+        // Events live for one hour normally. If the relay is running low on
+        // battery (or is read-only), use the 5 minute floor to spend less.
+        let mut ttl = event::DEFAULT_TTL;
+        if let Ok(node) = rabta.node() {
+            let remaining = node
+                .pointer("/peers/battery/remaining")
+                .and_then(|v| v.as_f64());
+            let max = node
+                .pointer("/peers/battery/max")
+                .and_then(|v| v.as_f64());
+            let mode = node
+                .pointer("/peers/battery/mode")
+                .and_then(|v| v.as_str());
+            if let (Some(remaining), Some(max)) = (remaining, max) {
+                // Below the readwrite tier the relay is under battery
+                // pressure, so keep events short-lived.
+                if max > 0.0 && remaining / max < 0.75 {
+                    ttl = event::MIN_TTL;
+                }
+            }
+            if let Some(mode) = mode {
+                if mode != "readwrite" {
+                    warn!("relay battery mode is {}; publishes may be limited", mode);
+                    ttl = event::MIN_TTL;
+                }
+            }
+            debug!("relay battery: {}/{} ttl={}s", remaining.unwrap_or(0.0), max.unwrap_or(0.0), ttl);
+        }
+        Ok(Self {
+            folder,
+            config,
+            machine,
+            state,
+            rabta,
+            signing,
+            verifying,
+            ttl,
+            idle_timeout,
+            forever,
+            once,
+            force,
+            last_activity: Instant::now(),
+            _lock: lock,
+        })
+    }
+
+    pub fn run(&mut self) -> Result<()> {
+        info!(
+            "syncku in {} | tag {} | relay {}",
+            self.folder.display(),
+            self.machine.tag,
+            self.config.relay_base()
+        );
+        loop {
+            let mut activity = false;
+            match self.scan_and_publish() {
+                Ok(changed) => activity |= changed,
+                Err(e) => warn!("scan failed: {:#}", e),
+            }
+            match self.pull() {
+                Ok(changed) => activity |= changed,
+                Err(e) => warn!("pull failed: {:#}", e),
+            }
+            if activity {
+                self.last_activity = Instant::now();
+            }
+            if let Err(e) = self.state.save(&self.folder) {
+                warn!("state save failed: {:#}", e);
+            }
+            if self.once {
+                break;
+            }
+            if !self.forever && self.last_activity.elapsed() >= self.idle_timeout {
+                info!(
+                    "idle for {}s, exiting (use --forever to keep running)",
+                    self.last_activity.elapsed().as_secs()
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        Ok(())
+    }
+
+    fn local_path(&self, rel: &str) -> PathBuf {
+        self.folder.join(util::decode_rel_path(rel))
+    }
+
+    fn scan_and_publish(&mut self) -> Result<bool> {
+        let mut published = false;
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        let folder = self.folder.clone();
+        // Paths we deliberately do not touch: nested syncku roots. Their
+        // contents are owned by another instance and must not be deleted here.
+        let ignored: RefCell<Vec<String>> = RefCell::new(Vec::new());
+
+        let walker = WalkDir::new(&folder)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_dir() {
+                    let name = entry.file_name().to_string_lossy();
+                    if name == ".syncku" {
+                        return false;
+                    }
+                    if entry.path().join(crate::config::CONFIG_NAME).exists() {
+                        if let Ok(rel) = entry.path().strip_prefix(&folder) {
+                            ignored.borrow_mut().push(util::encode_rel_path(rel));
+                        }
+                        debug!("skipping nested root {}", entry.path().display());
+                        return false;
+                    }
+                }
+                true
+            });
+
+        for entry in walker {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("walk error: {}", e);
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let rel = match path.strip_prefix(&folder) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if util::is_skipped_rel(rel) {
+                continue;
+            }
+
+            if entry.file_type().is_dir() {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let rel_str = util::encode_rel_path(rel);
+                seen_dirs.insert(rel_str.clone());
+                self.state.pending_dir_deletes.remove(&rel_str);
+                if !self.state.dirs.contains(&rel_str) {
+                    match self.publish_dir(&rel_str) {
+                        Ok(true) => published = true,
+                        Ok(false) => {}
+                        Err(e) => warn!("publish dir {}: {:#}", rel.display(), e),
+                    }
+                }
+                continue;
+            }
+
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!("metadata {}: {}", path.display(), e);
+                    continue;
+                }
+            };
+            let size = meta.len();
+            let mtime = mtime_of(&meta);
+            let mtime_ns = mtime_ns_of(&meta);
+            let rel_str = util::encode_rel_path(rel);
+            seen_files.insert(rel_str.clone());
+            if !self.force {
+                if let Some(existing) = self.state.files.get(&rel_str) {
+                    if existing.size == size && existing.mtime_ns == mtime_ns {
+                        continue;
+                    }
+                }
+            }
+            match self.publish_file(path, &rel_str, size, mtime, mtime_ns, self.force) {
+                Ok(true) => published = true,
+                Ok(false) => {}
+                Err(e) => warn!("publish {}: {:#}", rel.display(), e),
+            }
+        }
+
+        let ignored = ignored.into_inner();
+        let missing_files: Vec<String> = self
+            .state
+            .files
+            .keys()
+            .filter(|key| !seen_files.contains(*key) && !under_prefix(key, &ignored))
+            .cloned()
+            .collect();
+        for rel in missing_files {
+            match self.publish_delete(&rel) {
+                Ok(true) => published = true,
+                Ok(false) => {}
+                Err(e) => warn!("delete {}: {:#}", rel, e),
+            }
+        }
+
+        let missing_dirs: Vec<String> = self
+            .state
+            .dirs
+            .iter()
+            .filter(|key| !seen_dirs.contains(*key) && !under_prefix(key, &ignored))
+            .cloned()
+            .collect();
+        for rel in missing_dirs {
+            match self.publish_dir_delete(&rel) {
+                Ok(true) => published = true,
+                Ok(false) => {}
+                Err(e) => warn!("delete dir {}: {:#}", rel, e),
+            }
+        }
+
+        Ok(published)
+    }
+
+    fn publish_dir(&mut self, rel: &str) -> Result<bool> {
+        let mtime = util::now_secs();
+        let data = event::dir_data(&self.machine.tag, rel, mtime);
+        let labels = event::dir_labels(&self.machine.tag, "m");
+        let envelope = event::make_envelope(
+            &self.signing,
+            &self.config.owner(),
+            data,
+            labels,
+            vec![],
+            self.ttl,
+        )?;
+        self.rabta.publish(&envelope)?;
+        self.state.dirs.insert(rel.to_string());
+        self.state.pending_dir_deletes.remove(rel);
+        self.state.tombstones.remove(rel);
+        info!("published dir {}", rel);
+        Ok(true)
+    }
+
+    fn publish_dir_delete(&mut self, rel: &str) -> Result<bool> {
+        let mtime = util::now_secs();
+        let data = event::dir_delete_data(&self.machine.tag, rel, mtime);
+        let labels = event::dir_labels(&self.machine.tag, "x");
+        let envelope = event::make_envelope(
+            &self.signing,
+            &self.config.owner(),
+            data,
+            labels,
+            vec![],
+            self.ttl,
+        )?;
+        self.rabta.publish(&envelope)?;
+        self.state.dirs.remove(rel);
+        self.state.pending_dir_deletes.remove(rel);
+        self.state.tombstones.insert(
+            rel.to_string(),
+            Tombstone {
+                mtime,
+                tag: self.machine.tag.clone(),
+            },
+        );
+        info!("published dir delete {}", rel);
+        Ok(true)
+    }
+
+    fn publish_delete(&mut self, rel: &str) -> Result<bool> {
+        let mtime = util::now_secs();
+        let data = event::delete_data(&self.machine.tag, rel, mtime);
+        let labels = event::delete_labels(&self.machine.tag);
+        let envelope = event::make_envelope(
+            &self.signing,
+            &self.config.owner(),
+            data,
+            labels,
+            vec![],
+            self.ttl,
+        )?;
+        self.rabta.publish(&envelope)?;
+        self.state.files.remove(rel);
+        self.state.pending.remove(rel);
+        self.state.tombstones.insert(
+            rel.to_string(),
+            Tombstone {
+                mtime,
+                tag: self.machine.tag.clone(),
+            },
+        );
+        info!("published delete {}", rel);
+        Ok(true)
+    }
+
+    fn publish_repair(
+        &mut self,
+        path: &str,
+        file_hash: &str,
+        missing: &[u32],
+    ) -> Result<()> {
+        let data = event::repair_data(&self.machine.tag, path, file_hash, missing);
+        let labels = event::repair_labels(&self.machine.tag, file_hash);
+        let envelope = event::make_envelope(
+            &self.signing,
+            &self.config.owner(),
+            data,
+            labels,
+            vec![],
+            self.ttl,
+        )?;
+        self.rabta.publish(&envelope)?;
+        info!("requested repair for {} ({} chunks)", path, missing.len());
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_file(
+        &mut self,
+        path: &Path,
+        rel: &str,
+        size: u64,
+        mtime: i64,
+        mtime_ns: i64,
+        force: bool,
+    ) -> Result<bool> {
+        let total = if size == 0 {
+            0
+        } else {
+            size.div_ceil(CHUNK_SIZE as u64) as u32
+        };
+
+        let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(total as usize);
+        {
+            let mut file = File::open(path)?;
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            loop {
+                let n = read_chunk(&mut file, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hashes.push(crypto::sha256(&buf[..n]));
+            }
+        }
+        if hashes.len() as u32 != total {
+            debug!("{} changed while hashing, will retry", rel);
+            return Ok(false);
+        }
+        let fh_hex = hex::encode(crypto::file_hash(&hashes));
+
+        let existing = self.state.files.get(rel).cloned();
+        if !force {
+            if let Some(existing) = &existing {
+                if existing.hash == fh_hex
+                    && existing.size == size
+                    && existing.mtime == mtime
+                    && existing.mtime_ns == mtime_ns
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        // If only metadata changed we can reuse the chunks already on the relay
+        // and publish just the file event.
+        let content_known =
+            !force && existing.as_ref().map(|e| e.hash == fh_hex).unwrap_or(false);
+        let ttl = self.ttl;
+
+        if total > 0 && !content_known {
+            let mut file = File::open(path)?;
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            for (index, hash) in hashes.iter().enumerate() {
+                let n = read_chunk(&mut file, &mut buf)?;
+                if n == 0 {
+                    bail!("file shrank during upload");
+                }
+                let chunk_hash = hex::encode(hash);
+                let encrypted = crypto::encrypt_chunk(
+                    &self.signing.to_bytes(),
+                    &buf[..n],
+                    chunk_hash.as_bytes(),
+                )?;
+                let ciphertext = BASE64.encode(&encrypted.ciphertext);
+                let data = event::chunk_data(
+                    &self.machine.tag,
+                    rel,
+                    &fh_hex,
+                    size,
+                    mtime,
+                    index as u32,
+                    total,
+                    &chunk_hash,
+                    n as u32,
+                    &encrypted.salt,
+                    &encrypted.nonce,
+                    &ciphertext,
+                );
+                let labels =
+                    event::chunk_labels(&self.machine.tag, &chunk_hash, &fh_hex);
+                let envelope = event::make_envelope(
+                    &self.signing,
+                    &self.config.owner(),
+                    data,
+                    labels,
+                    vec![],
+                    ttl,
+                )?;
+                self.rabta.publish(&envelope)?;
+            }
+        }
+
+        let after = fs::metadata(path)?;
+        if after.len() != size
+            || mtime_of(&after) != mtime
+            || mtime_ns_of(&after) != mtime_ns
+        {
+            debug!("{} changed during upload, skipping file event", rel);
+            return Ok(false);
+        }
+
+        let data = event::file_data(
+            &self.machine.tag,
+            rel,
+            &fh_hex,
+            size,
+            mtime,
+            total,
+        );
+        let labels = event::file_labels(&self.machine.tag, &fh_hex);
+        let envelope = event::make_envelope(
+            &self.signing,
+            &self.config.owner(),
+            data,
+            labels,
+            vec![],
+            ttl,
+        )?;
+        self.rabta.publish(&envelope)?;
+
+        self.state.files.insert(
+            rel.to_string(),
+            FileState {
+                size,
+                mtime,
+                mtime_ns,
+                hash: fh_hex,
+                chunks: hashes.iter().map(hex::encode).collect(),
+            },
+        );
+        self.state.tombstones.remove(rel);
+        if let Some(pending) = self.state.pending.remove(rel) {
+            let partial =
+                State::partial_dir(&self.folder).join(format!("{}.part", pending.hash));
+            let _ = fs::remove_file(partial);
+        }
+        info!("published {} ({} bytes, {} chunks)", rel, size, total);
+        Ok(true)
+    }
+
+    fn pull(&mut self) -> Result<bool> {
+        let previous_last = self.state.last_created_at;
+        let since = previous_last.saturating_sub(1);
+        let mut max_created = previous_last;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut pages = 0u32;
+
+        loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                bail!("event pagination did not terminate");
+            }
+            let (mut events, next) = self.rabta.list_page(
+                since,
+                PULL_PAGE,
+                Some("meta"),
+                cursor.as_deref(),
+            )?;
+            // Newest first, matching the relay's own ordering. This lets old
+            // versions be skipped instead of downloaded before the new one.
+            events.sort_by(|a, b| {
+                let ac = event::event_created_at(a);
+                let bc = event::event_created_at(b);
+                bc.cmp(&ac).then_with(|| {
+                    b.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .cmp(a.get("id").and_then(|v| v.as_str()).unwrap_or(""))
+                })
+            });
+
+            for envelope in events {
+                let created = event::event_created_at(&envelope);
+                if created > max_created {
+                    max_created = created;
+                }
+                if let Err(e) = event::verify_envelope(&envelope, &self.verifying) {
+                    warn!("ignoring invalid event: {:#}", e);
+                    continue;
+                }
+                let Some(data) = envelope.get("data") else {
+                    continue;
+                };
+                let Some(kind) = data.get("k").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(tag) = data.get("t").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if tag == self.machine.tag {
+                    continue;
+                }
+                let result = match kind {
+                    "f" => self.process_file_event(data, tag),
+                    "d" => self.process_delete_event(data, tag),
+                    "r" => self.process_repair_event(data, tag),
+                    "m" => self.process_dir_event(data, tag),
+                    "x" => self.process_dir_delete_event(data, tag),
+                    _ => Ok(()),
+                };
+                if let Err(e) = result {
+                    warn!("process {} event: {:#}", kind, e);
+                }
+            }
+
+            match next {
+                Some(c) => {
+                    if !seen_cursors.insert(c.clone()) {
+                        bail!("event pagination loop detected");
+                    }
+                    cursor = Some(c);
+                }
+                None => break,
+            }
+        }
+
+        self.state.last_created_at = max_created;
+        let retried = self.retry_pending()?;
+        let dirs = self.retry_pending_dirs();
+        Ok(max_created > previous_last || retried || dirs)
+    }
+
+    fn retry_pending(&mut self) -> Result<bool> {
+        let pending: Vec<(String, PendingFile)> = self
+            .state
+            .pending
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut changed = false;
+        for (path, p) in pending {
+            if self.pending_is_stale(&path, &p) {
+                self.state.pending.remove(&path);
+                let partial =
+                    State::partial_dir(&self.folder).join(format!("{}.part", p.hash));
+                let _ = fs::remove_file(partial);
+                continue;
+            }
+            let now = util::now_secs();
+            if now - p.last_repair_at >= REPAIR_INTERVAL {
+                let have: HashSet<u32> = p.have.iter().copied().collect();
+                let missing: Vec<u32> =
+                    (0..p.total).filter(|index| !have.contains(index)).collect();
+                if !missing.is_empty() {
+                    if let Err(e) = self.publish_repair(&path, &p.hash, &missing) {
+                        warn!("repair request failed: {:#}", e);
+                    } else if let Some(entry) = self.state.pending.get_mut(&path) {
+                        entry.last_repair_at = now;
+                    }
+                }
+            }
+            match self.download_file(
+                &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag,
+            ) {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(e) => warn!("retry {}: {:#}", path, e),
+            }
+        }
+        Ok(changed)
+    }
+
+    fn retry_pending_dirs(&mut self) -> bool {
+        let paths: Vec<String> = self.state.pending_dir_deletes.iter().cloned().collect();
+        let mut changed = false;
+        for path in paths {
+            let local = self.local_path(&path);
+            if !local.exists() {
+                self.state.pending_dir_deletes.remove(&path);
+                changed = true;
+                continue;
+            }
+            if !local.is_dir() {
+                self.state.pending_dir_deletes.remove(&path);
+                continue;
+            }
+            if fs::remove_dir(&local).is_ok() {
+                info!("removed dir {}", path);
+                self.state.dirs.remove(&path);
+                self.state.pending_dir_deletes.remove(&path);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn pending_is_stale(&self, path: &str, p: &PendingFile) -> bool {
+        if let Some(tombstone) = self.state.tombstones.get(path) {
+            let same_machine = tombstone.tag == p.tag;
+            if !same_machine
+                && !version_newer(p.mtime, &p.tag, tombstone.mtime, &tombstone.tag)
+            {
+                return true;
+            }
+        }
+        let local = self.local_path(path);
+        if let Ok(meta) = fs::metadata(&local) {
+            if meta.is_file() {
+                let local_mtime = mtime_of(&meta);
+                if local_mtime > p.mtime {
+                    return true;
+                }
+                if local_mtime == p.mtime && self.machine.tag.as_str() > p.tag.as_str() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn process_file_event(&mut self, data: &Value, tag: &str) -> Result<()> {
+        let path = data
+            .get("p")
+            .and_then(|v| v.as_str())
+            .context("file event missing path")?;
+        if !safe_event_path(path) {
+            bail!("unsafe path in file event: {}", path);
+        }
+        let file_hash = data
+            .get("fh")
+            .and_then(|v| v.as_str())
+            .context("file event missing hash")?;
+        let size = data
+            .get("fs")
+            .and_then(|v| v.as_u64())
+            .context("file event missing size")?;
+        let mtime = data
+            .get("m")
+            .and_then(|v| v.as_i64())
+            .context("file event missing mtime")?;
+        let total = data
+            .get("n")
+            .and_then(|v| v.as_u64())
+            .context("file event missing chunk count")? as u32;
+
+        let expected = if size == 0 {
+            0
+        } else {
+            size.div_ceil(CHUNK_SIZE as u64) as u32
+        };
+        if total != expected {
+            bail!("file event has inconsistent chunk count");
+        }
+
+        if let Some(tombstone) = self.state.tombstones.get(path) {
+            let same_machine = tombstone.tag == tag;
+            if !same_machine && !version_newer(mtime, tag, tombstone.mtime, &tombstone.tag)
+            {
+                return Ok(());
+            }
+        }
+
+        let local_path = self.local_path(path);
+        if local_path.exists() {
+            if local_path.is_dir() {
+                // A directory lost the path to a file; only replace it when
+                // it is empty. Otherwise retry after its files are deleted.
+                if fs::remove_dir(&local_path).is_err() {
+                    self.state.pending.insert(
+                        path.to_string(),
+                        PendingFile {
+                            hash: file_hash.to_string(),
+                            size,
+                            mtime,
+                            total,
+                            have: vec![],
+                            tag: tag.to_string(),
+                            last_repair_at: 0,
+                        },
+                    );
+                    return Ok(());
+                }
+            } else {
+                let meta = fs::metadata(&local_path)?;
+                let local_mtime = mtime_of(&meta);
+                if local_mtime > mtime {
+                    return Ok(());
+                }
+                if local_mtime == mtime && self.machine.tag.as_str() > tag {
+                    return Ok(());
+                }
+                if let Some(existing) = self.state.files.get(path) {
+                    if existing.hash == file_hash && existing.mtime == mtime {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        info!(
+            "pulling {} ({} bytes, {} chunks) from {}",
+            path, size, total, tag
+        );
+
+        if total == 0 {
+            util::ensure_parent(&local_path)?;
+            fs::write(&local_path, b"")?;
+            set_mtime(&local_path, mtime)?;
+            let meta = fs::metadata(&local_path)?;
+            self.state.files.insert(
+                path.to_string(),
+                FileState {
+                    size: 0,
+                    mtime,
+                    mtime_ns: mtime_ns_of(&meta),
+                    hash: file_hash.to_string(),
+                    chunks: vec![],
+                },
+            );
+            self.state.tombstones.remove(path);
+            self.state.pending.remove(path);
+            return Ok(());
+        }
+
+        match self.download_file(path, file_hash, size, mtime, total, &[], tag) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                warn!("download {} failed: {:#}", path, e);
+                self.state.pending.insert(
+                    path.to_string(),
+                    PendingFile {
+                        hash: file_hash.to_string(),
+                        size,
+                        mtime,
+                        total,
+                        have: vec![],
+                        tag: tag.to_string(),
+                        last_repair_at: 0,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_file(
+        &mut self,
+        path: &str,
+        file_hash: &str,
+        size: u64,
+        mtime: i64,
+        total: u32,
+        have: &[u32],
+        tag: &str,
+    ) -> Result<bool> {
+        if !safe_event_path(path) {
+            bail!("unsafe path in pending download: {}", path);
+        }
+        let was_pending = self.state.pending.contains_key(path);
+        let partial_path =
+            State::partial_dir(&self.folder).join(format!("{}.part", file_hash));
+        util::ensure_parent(&partial_path)?;
+        let mut partial = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&partial_path)?;
+        partial.set_len(size)?;
+
+        let mut received = vec![false; total as usize];
+        let mut received_count = 0u32;
+        for &index in have {
+            if let Some(slot) = received.get_mut(index as usize) {
+                if !*slot {
+                    *slot = true;
+                    received_count += 1;
+                }
+            }
+        }
+
+        let label = format!("file:{}", file_hash);
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut pages = 0u32;
+
+        loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                bail!("chunk pagination did not terminate");
+            }
+            let (events, next) =
+                self.rabta
+                    .list_page(0, CHUNK_PAGE, Some(&label), cursor.as_deref())?;
+
+            for envelope in events {
+                if let Err(e) = event::verify_envelope(&envelope, &self.verifying) {
+                    debug!("skipping invalid chunk event: {:#}", e);
+                    continue;
+                }
+                let Some(data) = envelope.get("data") else {
+                    continue;
+                };
+                if data.get("k").and_then(|v| v.as_str()) != Some("c") {
+                    continue;
+                }
+                if data.get("fh").and_then(|v| v.as_str()) != Some(file_hash) {
+                    continue;
+                }
+                let index = match data.get("i").and_then(|v| v.as_u64()) {
+                    Some(i) if (i as u32) < total => i as u32,
+                    _ => continue,
+                };
+                if received[index as usize] {
+                    continue;
+                }
+                let chunk_hash = match data.get("h").and_then(|v| v.as_str()) {
+                    Some(h) => h,
+                    None => continue,
+                };
+                let salt_hex = match data.get("sa").and_then(|v| v.as_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let nonce_hex = match data.get("no").and_then(|v| v.as_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let ciphertext_b64 = match data.get("d").and_then(|v| v.as_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let salt_bytes = hex::decode(salt_hex)?;
+                let nonce_bytes = hex::decode(nonce_hex)?;
+                if salt_bytes.len() != 16 || nonce_bytes.len() != 12 {
+                    continue;
+                }
+                let mut salt = [0u8; 16];
+                salt.copy_from_slice(&salt_bytes);
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&nonce_bytes);
+                let ciphertext = match BASE64.decode(ciphertext_b64) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                let plaintext = match crypto::decrypt_chunk(
+                    &self.signing.to_bytes(),
+                    &salt,
+                    &nonce,
+                    chunk_hash.as_bytes(),
+                    &ciphertext,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        debug!(
+                            "chunk decrypt failed for {}:{}: {:#}",
+                            file_hash, index, e
+                        );
+                        continue;
+                    }
+                };
+                if crypto::sha256_hex(&plaintext) != chunk_hash {
+                    warn!("chunk hash mismatch for {}:{}", file_hash, index);
+                    continue;
+                }
+                partial.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+                partial.write_all(&plaintext)?;
+                received[index as usize] = true;
+                received_count += 1;
+            }
+
+            match next {
+                Some(c) => {
+                    if !seen_cursors.insert(c.clone()) {
+                        bail!("chunk pagination loop detected");
+                    }
+                    cursor = Some(c);
+                }
+                None => break,
+            }
+        }
+
+        partial.flush()?;
+        partial.sync_all()?;
+        drop(partial);
+
+        if received_count < total {
+            let missing: Vec<u32> = received
+                .iter()
+                .enumerate()
+                .filter(|(_, got)| !**got)
+                .map(|(index, _)| index as u32)
+                .collect();
+            warn!(
+                "{}: missing {} of {} chunks on relay, will retry",
+                path,
+                missing.len(),
+                total
+            );
+            if !was_pending {
+                if let Err(e) = self.publish_repair(path, file_hash, &missing) {
+                    warn!("repair request failed: {:#}", e);
+                }
+            }
+            let have: Vec<u32> = received
+                .iter()
+                .enumerate()
+                .filter(|(_, got)| **got)
+                .map(|(index, _)| index as u32)
+                .collect();
+            let last_repair_at = if was_pending {
+                self.state
+                    .pending
+                    .get(path)
+                    .map(|entry| entry.last_repair_at)
+                    .unwrap_or(0)
+            } else {
+                util::now_secs()
+            };
+            self.state.pending.insert(
+                path.to_string(),
+                PendingFile {
+                    hash: file_hash.to_string(),
+                    size,
+                    mtime,
+                    total,
+                    have,
+                    tag: tag.to_string(),
+                    last_repair_at,
+                },
+            );
+            return Ok(false);
+        }
+
+        if let Err(e) = verify_file_hash(&partial_path, file_hash, total) {
+            let _ = fs::remove_file(&partial_path);
+            self.state.pending.remove(path);
+            return Err(e);
+        }
+
+        set_mtime(&partial_path, mtime)?;
+        let final_path = self.local_path(path);
+        util::ensure_parent(&final_path)?;
+        if final_path.exists() {
+            if final_path.is_dir() {
+                fs::remove_dir(&final_path)
+                    .with_context(|| format!("replace directory {}", final_path.display()))?;
+            } else {
+                fs::remove_file(&final_path)?;
+            }
+        }
+        fs::rename(&partial_path, &final_path)?;
+        let meta = fs::metadata(&final_path)?;
+        self.state.files.insert(
+            path.to_string(),
+            FileState {
+                size,
+                mtime,
+                mtime_ns: mtime_ns_of(&meta),
+                hash: file_hash.to_string(),
+                chunks: vec![],
+            },
+        );
+        self.state.tombstones.remove(path);
+        self.state.pending.remove(path);
+        info!("pulled {} ({} bytes)", path, size);
+        Ok(true)
+    }
+
+    fn process_delete_event(&mut self, data: &Value, tag: &str) -> Result<()> {
+        let path = data
+            .get("p")
+            .and_then(|v| v.as_str())
+            .context("delete event missing path")?;
+        if !safe_event_path(path) {
+            bail!("unsafe path in delete event: {}", path);
+        }
+        let mtime = data
+            .get("m")
+            .and_then(|v| v.as_i64())
+            .context("delete event missing mtime")?;
+
+        if let Some(tombstone) = self.state.tombstones.get(path) {
+            if !version_newer(mtime, tag, tombstone.mtime, &tombstone.tag) {
+                return Ok(());
+            }
+        }
+
+        let local_path = self.local_path(path);
+        if local_path.exists() && local_path.is_file() {
+            let meta = fs::metadata(&local_path)?;
+            let local_mtime = mtime_of(&meta);
+            if local_mtime > mtime {
+                return Ok(());
+            }
+            if local_mtime == mtime && self.machine.tag.as_str() > tag {
+                return Ok(());
+            }
+            fs::remove_file(&local_path)?;
+            info!("deleted {}", path);
+        }
+        if let Some(existing) = self.state.files.remove(path) {
+            let partial =
+                State::partial_dir(&self.folder).join(format!("{}.part", existing.hash));
+            let _ = fs::remove_file(partial);
+        }
+        self.state.pending.remove(path);
+        self.state.tombstones.insert(
+            path.to_string(),
+            Tombstone {
+                mtime,
+                tag: tag.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    fn process_repair_event(&mut self, data: &Value, _tag: &str) -> Result<()> {
+        let path = data
+            .get("p")
+            .and_then(|v| v.as_str())
+            .context("repair event missing path")?;
+        if !safe_event_path(path) {
+            bail!("unsafe path in repair event: {}", path);
+        }
+        let file_hash = data
+            .get("fh")
+            .and_then(|v| v.as_str())
+            .context("repair event missing hash")?;
+        let known_hash = match self.state.files.get(path) {
+            Some(existing) => existing.hash.clone(),
+            None => return Ok(()),
+        };
+        if known_hash != file_hash {
+            return Ok(());
+        }
+        let local_path = self.local_path(path);
+        if !local_path.is_file() {
+            return Ok(());
+        }
+        let meta = fs::metadata(&local_path)?;
+        let size = meta.len();
+        let mtime = mtime_of(&meta);
+        let mtime_ns = mtime_ns_of(&meta);
+        info!("repairing {} for peer", path);
+        self.publish_file(&local_path, path, size, mtime, mtime_ns, true)?;
+        Ok(())
+    }
+
+    fn process_dir_event(&mut self, data: &Value, tag: &str) -> Result<()> {
+        let path = data
+            .get("p")
+            .and_then(|v| v.as_str())
+            .context("dir event missing path")?;
+        if !safe_event_path(path) {
+            bail!("unsafe path in dir event: {}", path);
+        }
+        let mtime = data
+            .get("m")
+            .and_then(|v| v.as_i64())
+            .context("dir event missing mtime")?;
+
+        if let Some(tombstone) = self.state.tombstones.get(path) {
+            let same_machine = tombstone.tag == tag;
+            if !same_machine && !version_newer(mtime, tag, tombstone.mtime, &tombstone.tag)
+            {
+                return Ok(());
+            }
+        }
+
+        let local_path = self.local_path(path);
+        if local_path.exists() && !local_path.is_dir() {
+            return Ok(());
+        }
+        if !local_path.exists() {
+            fs::create_dir_all(&local_path)
+                .with_context(|| format!("create dir {}", local_path.display()))?;
+            // Stamp the event's mtime so a later delete (processed out of
+            // order on a fresh machine) still wins.
+            if let Err(e) = set_mtime(&local_path, mtime) {
+                debug!("could not set mtime on dir {}: {:#}", path, e);
+            }
+            info!("created dir {}", path);
+        }
+        self.state.dirs.insert(path.to_string());
+        self.state.pending_dir_deletes.remove(path);
+        self.state.tombstones.remove(path);
+        Ok(())
+    }
+
+    fn process_dir_delete_event(&mut self, data: &Value, tag: &str) -> Result<()> {
+        let path = data
+            .get("p")
+            .and_then(|v| v.as_str())
+            .context("dir delete event missing path")?;
+        if !safe_event_path(path) {
+            bail!("unsafe path in dir delete event: {}", path);
+        }
+        let mtime = data
+            .get("m")
+            .and_then(|v| v.as_i64())
+            .context("dir delete event missing mtime")?;
+
+        if let Some(tombstone) = self.state.tombstones.get(path) {
+            if !version_newer(mtime, tag, tombstone.mtime, &tombstone.tag) {
+                return Ok(());
+            }
+        }
+
+        let local_path = self.local_path(path);
+        if local_path.exists() {
+            if !local_path.is_dir() {
+                return Ok(());
+            }
+            let meta = fs::metadata(&local_path)?;
+            if mtime_of(&meta) > mtime {
+                return Ok(());
+            }
+            if fs::remove_dir(&local_path).is_err() {
+                // Directory still has files (perhaps their deletes arrive
+                // later); remember to retry once it is empty.
+                debug!("dir {} not empty, deferring removal", path);
+                self.state.pending_dir_deletes.insert(path.to_string());
+                self.state.tombstones.insert(
+                    path.to_string(),
+                    Tombstone {
+                        mtime,
+                        tag: tag.to_string(),
+                    },
+                );
+                return Ok(());
+            }
+            info!("removed dir {}", path);
+        }
+        self.state.dirs.remove(path);
+        self.state.pending_dir_deletes.remove(path);
+        self.state.tombstones.insert(
+            path.to_string(),
+            Tombstone {
+                mtime,
+                tag: tag.to_string(),
+            },
+        );
+        Ok(())
+    }
+}
+
+fn safe_event_path(path: &str) -> bool {
+    util::is_safe_rel(path) && !util::is_skipped_rel(&util::decode_rel_path(path))
+}
+
+fn under_prefix(key: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|prefix| {
+        key == prefix
+            || (key.len() > prefix.len()
+                && key.starts_with(prefix.as_str())
+                && key.as_bytes()[prefix.len()] == b'/')
+    })
+}
+
+fn version_newer(m1: i64, t1: &str, m2: i64, t2: &str) -> bool {
+    m1 > m2 || (m1 == m2 && t1 > t2)
+}
+
+fn mtime_of(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn mtime_ns_of(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn set_mtime(path: &Path, mtime: i64) -> Result<()> {
+    let modified = UNIX_EPOCH + Duration::from_secs(mtime.max(0) as u64);
+    let times = fs::FileTimes::new().set_modified(modified);
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .with_context(|| format!("open {} to set mtime", path.display()))?;
+    file.set_times(times)
+        .with_context(|| format!("set mtime on {}", path.display()))?;
+    Ok(())
+}
+
+fn read_chunk(file: &mut File, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+fn verify_file_hash(path: &Path, expected: &str, total: u32) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(total as usize);
+    loop {
+        let n = read_chunk(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hashes.push(crypto::sha256(&buf[..n]));
+    }
+    if hashes.len() as u32 != total {
+        bail!("partial file has wrong chunk count");
+    }
+    let actual = hex::encode(crypto::file_hash(&hashes));
+    if actual != expected {
+        bail!("file hash mismatch: expected {}, got {}", expected, actual);
+    }
+    Ok(())
+}
+
+pub fn print_status(folder: &Path) -> Result<()> {
+    let config = Config::load(folder)?;
+    let machine = Machine::load_or_create(folder)?;
+    let state = State::load(folder)?;
+    println!("folder:       {}", folder.display());
+    println!("relay:        {}", config.relay_base());
+    println!("owner:        {}", config.owner());
+    println!("machine tag:  {}", machine.tag);
+    println!("last event:   {}", state.last_created_at);
+    println!("files known:  {}", state.files.len());
+    println!("dirs known:   {}", state.dirs.len());
+    println!("tombstones:   {}", state.tombstones.len());
+    println!("pending:      {}", state.pending.len());
+    println!("pending dirs: {}", state.pending_dir_deletes.len());
+    Ok(())
+}

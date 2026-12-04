@@ -1,2 +1,228 @@
 # syncku
-Uncensorable Syncthing Alternative that uses 10 Mb ram 
+
+An uncensorable, low-RAM alternative to Syncthing. Point it at a folder and every
+machine that shares that folder's `syncku.json` keeps a mirror of the folder,
+using the [Rabta](https://rabta.space) relay network as transport. No ports, no
+discovery servers, no accounts, and no central storage of your files.
+
+- **Low RAM** – streaming chunking, small event pages, one file at a time.
+- **End-to-end encrypted** – every chunk is AES-256-GCM encrypted before it
+  leaves the machine. The relay only sees ciphertext.
+- **Uncensorable transport** – plain HTTP(S) to a Rabta relay; any Rabta node
+  works, including your own.
+- **Self-healing** – missing chunks are detected, re-requested, and re-published
+  by any online peer.
+- **Multi-machine** – all machines share one keypair per folder and identify
+  themselves with random per-machine tags.
+
+## Build
+
+```bash
+cargo build --release
+# binary at target/release/syncku
+```
+
+Rust 1.75+ is required. The binary is self-contained.
+
+## Quick start
+
+On the first machine:
+
+```bash
+mkdir ~/notes
+syncku --init ~/notes          # creates ~/notes/syncku.json
+syncku ~/notes                 # sync until 1 hour of inactivity
+```
+
+Copy `~/notes/syncku.json` to the same folder on every other machine (it is the
+shared identity), then run:
+
+```bash
+syncku ~/notes
+```
+
+Each machine creates its own `.syncku/machine.json` tag on first run. The tag is
+never copied between machines.
+
+To keep a machine online permanently:
+
+```bash
+syncku -forever ~/notes        # or --forever
+```
+
+Run as many instances as you like, one per folder. A lock file prevents two
+instances from syncing the same folder at once.
+
+## CLI
+
+```
+syncku [FOLDER] [OPTIONS]
+
+  FOLDER                 folder to sync (default: current directory)
+  -f, --forever          never exit because of inactivity
+      --once             run one scan/pull cycle, then exit
+      --idle-timeout N   exit after N seconds without activity (0 = forever)
+      --init             create syncku.json and a machine tag, then exit
+      --status           show identity and state, then exit
+      --repair           re-publish every file once and exit
+      --new-tag          generate a new machine tag, then exit
+      --relay URL        relay base URL (default https://rabta.space)
+      --force            overwrite an existing syncku.json with --init
+```
+
+If `syncku.json` is missing, `syncku <folder>` creates a new identity
+automatically and prints a reminder to copy it to the other machines.
+
+## Configuration
+
+`syncku.json` lives in the synced folder and is **never synced**:
+
+```json
+{
+  "version": 1,
+  "privatekey": "<64 hex chars>",
+  "publickey": "<64 hex chars>",
+  "relay": "https://rabta.space",
+  "idle_timeout_secs": 3600
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `privatekey` | Ed25519 seed. Also the source of the chunk-encryption key. |
+| `publickey` | Ed25519 public key; the Rabta `owner` is `ed25519:<publickey>`. |
+| `relay` | Rabta base URL. |
+| `idle_timeout_secs` | Inactivity before exit; `0` or `--forever` disables it. |
+
+Keep `syncku.json` private. Anyone with it can read and write the folder.
+
+## How it works
+
+### Identity and machines
+
+One keypair per folder. The public key is the Rabta `owner`, so all machines
+with the same `syncku.json` read the same event stream. Each machine stores a
+random 128-bit tag in `.syncku/machine.json`; every event carries
+`machine:<tag>` and a machine ignores its own events. This separates machines
+without needing a second keypair.
+
+### Files and chunks
+
+Files are split into 64 KB chunks. Each chunk is encrypted with
+AES-256-GCM:
+
+- key = HKDF-SHA256(shared private key, random 16-byte salt, `syncku/chunk/v1`)
+- nonce = random 12 bytes
+- AAD = hex SHA-256 of the plaintext chunk
+
+The encrypted chunk (base64) is embedded in a Rabta event `data`, together with
+the path, file hash, file size, mtime, chunk index, chunk count, and chunk hash.
+A 64 KB chunk becomes an ~87 KB event, comfortably under Rabta's 100 KB event
+limit, at 1 battery unit instead of 100 for a blob.
+
+A separate file event announces the finished file and its chunk count. File
+events, delete events, directory events, and repair requests all carry the
+`meta` label, so pulling metadata does not download chunk payloads.
+
+### Conflict resolution
+
+Last writer wins, ordered by `(mtime, machine tag)`. Deletions leave tombstones
+with the deletion time and tag, so an old copy that reappears on a peer cannot
+resurrect a deleted file. If a file is deleted and re-created by the same
+machine, the re-creation wins.
+
+### Empty directories
+
+Directories are mirrored too. A directory create event is published for each
+new directory; a directory delete event removes it only when it is empty. If a
+directory still has files, removal is retried later, after the file deletes
+arrive.
+
+### Auto-repair
+
+A pull that cannot find every chunk on the relay:
+
+1. keeps the partial file in `.syncku/partial/`,
+2. records a pending download with the chunks it already has,
+3. publishes a repair request naming the missing chunks,
+4. retries on later cycles, re-announcing the repair every 10 minutes,
+5. drops the pending entry if a tombstone or a newer local edit makes it
+   obsolete.
+
+Any online peer that has the file re-publishes the requested chunks. This also
+covers relay eviction and event expiry. Downloaded files are verified against
+the file hash before they are moved into place.
+
+### TTL and idle exit
+
+Events live for **1 hour** when the relay is healthy. If the relay reports
+battery pressure (`peers.battery.remaining / max < 0.75`) or a non-`readwrite`
+mode, the TTL drops to **5 minutes** to spend less. This is the 5-minute to
+1-hour range.
+
+The process exits after 1 hour without a scan change, pull, or successful
+repair. Use `--forever` (or `idle_timeout_secs: 0`) to run continuously.
+
+### What is not synced
+
+- `syncku.json`
+- `.syncku/` (machine tag, state, partial downloads, lock)
+- `.syncku-tmp-*` temporary files
+- any subdirectory that itself contains `syncku.json` (a nested sync root)
+- symlinks
+
+## Relay notes
+
+- Events are ephemeral. A machine that was offline longer than the TTL can still
+  catch up as long as at least one machine with the data is online: it publishes
+  repair requests and the online peer re-publishes the chunks.
+- Keep clocks roughly in sync; Rabta rejects `created_at` timestamps in its
+  future.
+- Any Rabta relay works. Point `relay` at your own node if you prefer.
+
+## Running as a service
+
+`/etc/systemd/system/syncku@.service`:
+
+```ini
+[Unit]
+Description=syncku for %i
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/syncku --forever %i
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now syncku@/home/me/notes.service
+```
+
+## Security
+
+- Chunks are encrypted with a key derived from the folder private key; the relay
+  cannot read them.
+- Events are signed with Ed25519 and verified before use. Events from other
+  owners are ignored.
+- Metadata (paths, sizes, mtimes, machine tags) is visible to the relay. If
+  filenames are sensitive, encrypt the folder before syncing or use a private
+  relay.
+- There is no forward secrecy: the same private key decrypts old events.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `another syncku instance is already running` | Stop the other process or remove a stale `.syncku/lock`. |
+| `relay rejected event: HTTP 413` | A chunk event exceeded 100 KB; check the relay's limits. |
+| Files never arrive | Ensure at least one peer with the data is online and clocks are close. |
+| `relay battery mode is ...` | The relay is under pressure; events use the 5-minute TTL. |
+| New machine joins much later | Keep an existing machine running so it can answer repair requests. |
+
+## License
+
+MIT
