@@ -2,7 +2,6 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use fs2::FileExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
 use serde_json::Value;
@@ -40,9 +39,7 @@ pub struct SyncCtx {
     pub verifying: VerifyingKey,
     pub ttl: i64,
     pub idle_timeout: Duration,
-    pub forever: bool,
-    pub once: bool,
-    pub force: bool,
+    pub repair: bool,
     pub last_activity: Instant,
     pub ignore: util::IgnoreRules,
     _lock: File,
@@ -54,9 +51,7 @@ impl SyncCtx {
         config: Config,
         machine: Machine,
         idle_timeout: Duration,
-        forever: bool,
-        once: bool,
-        force: bool,
+        repair: bool,
     ) -> Result<Self> {
         State::prepare_dirs(&folder)?;
         let lock_path = State::lock_path(&folder);
@@ -67,7 +62,7 @@ impl SyncCtx {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
-        if lock.try_lock_exclusive().is_err() {
+        if lock.try_lock().is_err() {
             bail!(
                 "another syncku instance is already running in {}",
                 folder.display()
@@ -119,9 +114,7 @@ impl SyncCtx {
             verifying,
             ttl,
             idle_timeout,
-            forever,
-            once,
-            force,
+            repair,
             last_activity: Instant::now(),
             ignore,
             _lock: lock,
@@ -152,7 +145,7 @@ impl SyncCtx {
                 self.last_activity = Instant::now();
             } else {
                 idle_cycles += 1;
-                if idle_cycles % 60 == 0 {
+                if idle_cycles.is_multiple_of(60) {
                     info!(
                         "idle for {}s, waiting for changes",
                         self.last_activity.elapsed().as_secs()
@@ -163,12 +156,12 @@ impl SyncCtx {
                 warn!("state save failed: {:#}", e);
             }
             debug!("cycle finished in {:.2}s", started.elapsed().as_secs_f64());
-            if self.once {
+            if self.repair {
                 break;
             }
-            if !self.forever && self.last_activity.elapsed() >= self.idle_timeout {
+            if self.last_activity.elapsed() >= self.idle_timeout {
                 info!(
-                    "idle for {}s, exiting (use --forever to keep running)",
+                    "idle for {}s, exiting",
                     self.last_activity.elapsed().as_secs()
                 );
                 break;
@@ -277,14 +270,14 @@ impl SyncCtx {
             let mtime_ns = mtime_ns_of(&meta);
             let rel_str = util::encode_rel_path(rel);
             seen_files.insert(rel_str.clone());
-            if !self.force {
+            if !self.repair {
                 if let Some(existing) = self.state.files.get(&rel_str) {
                     if existing.size == size && existing.mtime_ns == mtime_ns {
                         continue;
                     }
                 }
             }
-            match self.publish_file(path, &rel_str, size, mtime, mtime_ns, self.force) {
+            match self.publish_file(path, &rel_str, size, mtime, mtime_ns, self.repair) {
                 Ok(true) => published = true,
                 Ok(false) => {}
                 Err(e) => warn!("publish {}: {:#}", rel.display(), e),
@@ -529,7 +522,6 @@ impl SyncCtx {
                 mtime,
                 mtime_ns,
                 hash: fh_hex,
-                chunks: hashes.iter().map(hex::encode).collect(),
             },
         );
         self.state.tombstones.remove(rel);
@@ -923,7 +915,6 @@ impl SyncCtx {
                     mtime,
                     mtime_ns: mtime_ns_of(&meta),
                     hash: file_hash.to_string(),
-                    chunks: vec![],
                 },
             );
             self.state.tombstones.remove(path);
@@ -1180,7 +1171,6 @@ impl SyncCtx {
                 mtime,
                 mtime_ns: mtime_ns_of(&meta),
                 hash: file_hash.to_string(),
-                chunks: vec![],
             },
         );
         self.state.tombstones.remove(path);

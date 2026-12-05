@@ -40,12 +40,6 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Sync a folder (the default when no subcommand is given)
-    Sync {
-        /// Folder to sync (defaults to the current directory)
-        #[arg(value_name = "FOLDER")]
-        folder: Option<PathBuf>,
-    },
     /// Create syncku.json and a machine tag, then exit
     Init {
         /// Folder to initialize (defaults to the current directory)
@@ -83,8 +77,7 @@ fn main() -> Result<()> {
     let (command, sub_folder) = match command {
         Some(command) => {
             let folder = match &command {
-                Command::Sync { folder }
-                | Command::Init { folder }
+                Command::Init { folder }
                 | Command::Status { folder }
                 | Command::Repair { folder }
                 | Command::NewTag { folder } => folder.clone(),
@@ -107,8 +100,8 @@ fn main() -> Result<()> {
             println!("new machine tag: {}", machine.tag);
             Ok(())
         }
-        Some(Command::Repair { .. }) => run_sync(folder, true, true),
-        Some(Command::Sync { .. }) | None => run_sync(folder, false, false),
+        Some(Command::Repair { .. }) => run_sync(folder, true),
+        None => run_sync(folder, false),
     }
 }
 
@@ -150,7 +143,7 @@ fn init(folder: &Path) -> Result<()> {
     if path.exists() {
         bail!("{} already exists; remove it first", path.display());
     }
-    let config = Config::create(folder, None)?;
+    let config = Config::create(folder)?;
     let machine = Machine::load_or_create(folder)?;
     println!("created {}", path.display());
     println!("owner:       {}", config.owner());
@@ -160,7 +153,7 @@ fn init(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_sync(folder: PathBuf, once: bool, force: bool) -> Result<()> {
+fn run_sync(folder: PathBuf, repair: bool) -> Result<()> {
     if !folder.exists() {
         bail!("folder does not exist: {}", folder.display());
     }
@@ -172,25 +165,16 @@ fn run_sync(folder: PathBuf, once: bool, force: bool) -> Result<()> {
                 folder.display()
             );
             println!("copy syncku.json to the same folder on other machines to join");
-            Config::create(&folder, None)?
+            Config::create(&folder)?
         }
     };
     let machine = Machine::load_or_create(&folder)?;
     let idle_secs = config.idle_timeout_secs;
-    let forever = idle_secs == 0;
-    let idle_timeout = if forever {
-        Duration::from_secs(u64::MAX)
+    let idle_timeout = if idle_secs == 0 {
+        Duration::MAX
     } else {
         Duration::from_secs(idle_secs)
     };
-    let mut ctx = SyncCtx::new(
-        folder,
-        config,
-        machine,
-        idle_timeout,
-        forever,
-        once,
-        force,
-    )?;
+    let mut ctx = SyncCtx::new(folder, config, machine, idle_timeout, repair)?;
     ctx.run()
 }

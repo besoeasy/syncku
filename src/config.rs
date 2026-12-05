@@ -56,13 +56,13 @@ impl Config {
         Self::load(folder).map(Some)
     }
 
-    pub fn create(folder: &Path, relay: Option<String>) -> Result<Self> {
+    pub fn create(folder: &Path) -> Result<Self> {
         let signing = SigningKey::generate(&mut OsRng);
         let config = Config {
             version: 1,
             privatekey: hex::encode(signing.to_bytes()),
             publickey: hex::encode(signing.verifying_key().to_bytes()),
-            relay: relay.unwrap_or_else(|| DEFAULT_RELAY.to_string()),
+            relay: DEFAULT_RELAY.to_string(),
             idle_timeout_secs: DEFAULT_IDLE_SECS,
             log_level: default_log_level(),
         };

@@ -29,7 +29,6 @@ pub struct FileState {
     #[serde(default)]
     pub mtime_ns: i64,
     pub hash: String,
-    pub chunks: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

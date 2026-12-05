@@ -116,7 +116,6 @@ instances from syncing the same folder at once.
 syncku [FOLDER] [COMMAND] [OPTIONS]
 
 Commands
-  sync       sync a folder (the default when no command is given)
   init       create syncku.json and a machine tag, then exit
   status     show config, identity and state, then exit
   repair     re-publish every file once and exit
@@ -128,7 +127,8 @@ Options
   -q, --quiet       only warnings and errors
 ```
 
-Everything else is configured in `syncku.json`.
+With no command, `syncku [FOLDER]` syncs the folder. Everything else is
+configured in `syncku.json`.
 
 If `syncku.json` is missing, `syncku <folder>` creates a new identity
 automatically and prints a reminder to copy it to the other machines.
