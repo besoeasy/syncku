@@ -374,10 +374,11 @@ mod tests {
                 tag: "0123456789abcdef0123456789abcdef".to_string(),
             })
             .collect();
-        let budget = crate::event::MAX_EVENT_BYTES - 5_000;
+        let budget = crate::event::MAX_EVENT_BYTES - 30_000;
         let pages = pack(&entries, budget);
         assert!(pages.len() > 1);
         let root = root(&entries);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
         for (index, page) in pages.iter().enumerate() {
             let data = page_data(
                 "tag",
@@ -395,6 +396,16 @@ mod tests {
                 index,
                 raw.len()
             );
+            // The encrypted envelope must still fit the relay's event cap.
+            crate::event::make_envelope(
+                &signing,
+                "ed25519:aa",
+                data,
+                page_labels("tag"),
+                vec![],
+                3600,
+            )
+            .unwrap();
         }
         let total: usize = pages.iter().map(|page| page.len()).sum();
         assert_eq!(total, entries.len());

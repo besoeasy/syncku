@@ -40,8 +40,9 @@ const CONFLICT_MARKER: &str = ".sync-conflict-";
 // least this often so peers returning from offline can reconcile.
 const MANIFEST_MIN_INTERVAL: u64 = 60;
 const MANIFEST_MAX_INTERVAL: u64 = 20 * 60;
-// Leave room for the envelope around a manifest page.
-const MANIFEST_PAGE_BUDGET: usize = event::MAX_EVENT_BYTES - 5_000;
+// Leave room for the envelope around a manifest page and for the metadata
+// encryption, which expands the payload by a third (base64).
+const MANIFEST_PAGE_BUDGET: usize = event::MAX_EVENT_BYTES - 30_000;
 // Drop tombstones after this long so state and manifests stay bounded. A
 // peer offline longer than this could resurrect a deleted file.
 const TOMBSTONE_RETENTION: i64 = 30 * 24 * 3600;
@@ -752,8 +753,12 @@ impl SyncCtx {
                     warn!("ignoring invalid event: {:#}", e);
                     continue;
                 }
-                let Some(data) = envelope.get("data") else {
-                    continue;
+                let data = match event::event_data(&envelope, &self.signing) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        debug!("skipping unreadable event: {:#}", e);
+                        continue;
+                    }
                 };
                 let Some(kind) = data.get("k").and_then(|v| v.as_str()) else {
                     continue;
@@ -765,12 +770,12 @@ impl SyncCtx {
                     continue;
                 }
                 let result = match kind {
-                    "f" => self.process_file_event(data, tag),
-                    "d" => self.process_delete_event(data, tag),
-                    "r" => self.process_repair_event(data, tag),
-                    "m" => self.process_dir_event(data, tag),
-                    "x" => self.process_dir_delete_event(data, tag),
-                    "s" => self.process_manifest_event(data, tag),
+                    "f" => self.process_file_event(&data, tag),
+                    "d" => self.process_delete_event(&data, tag),
+                    "r" => self.process_repair_event(&data, tag),
+                    "m" => self.process_dir_event(&data, tag),
+                    "x" => self.process_dir_delete_event(&data, tag),
+                    "s" => self.process_manifest_event(&data, tag),
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
@@ -1116,8 +1121,12 @@ impl SyncCtx {
                     debug!("skipping invalid chunk event: {:#}", e);
                     continue;
                 }
-                let Some(data) = envelope.get("data") else {
-                    continue;
+                let data = match event::event_data(&envelope, &self.signing) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        debug!("skipping unreadable chunk event: {:#}", e);
+                        continue;
+                    }
                 };
                 if data.get("k").and_then(|v| v.as_str()) != Some("c") {
                     continue;

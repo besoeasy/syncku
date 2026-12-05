@@ -1,13 +1,17 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const CHUNK_INFO: &[u8] = b"syncku/chunk/v1";
+/// Key material for encrypting event metadata (paths, sizes, mtimes, tags).
+pub const META_INFO: &[u8] = b"syncku/meta/v1";
 
 /// The relay only stores blobs that look like its own encrypted container:
 /// magic, version, a 16-byte salt, ciphertext and a 16-byte tag, at least
@@ -155,6 +159,60 @@ pub fn decrypt_chunk(
     Ok(plaintext)
 }
 
+fn derive_meta_key(seed: &[u8; 32]) -> Result<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(None, seed);
+    let mut okm = [0u8; 32];
+    hk.expand(META_INFO, &mut okm)
+        .map_err(|_| anyhow::anyhow!("hkdf expand failed"))?;
+    Ok(okm)
+}
+
+/// Encrypt an event's `data` payload so only holders of the folder key can
+/// read it. The relay still sees labels, timestamps and blob hashes.
+pub fn encrypt_meta(seed: &[u8; 32], value: &Value) -> Result<Value> {
+    let plaintext = serde_json::to_vec(value)?;
+    let key = derive_meta_key(seed)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).context("aes key")?;
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
+        .map_err(|_| anyhow::anyhow!("metadata encryption failed"))?;
+    Ok(json!({
+        "e": 1,
+        "n": BASE64.encode(nonce),
+        "d": BASE64.encode(ciphertext),
+    }))
+}
+
+/// Decrypt `data`; plaintext payloads from older versions pass through.
+pub fn decrypt_meta(seed: &[u8; 32], value: &Value) -> Result<Value> {
+    match value.get("e").and_then(Value::as_u64) {
+        None => return Ok(value.clone()),
+        Some(1) => {}
+        Some(version) => bail!("unsupported metadata version {}", version),
+    }
+    let nonce_b64 = value
+        .get("n")
+        .and_then(Value::as_str)
+        .context("metadata missing nonce")?;
+    let data_b64 = value
+        .get("d")
+        .and_then(Value::as_str)
+        .context("metadata missing payload")?;
+    let nonce = BASE64.decode(nonce_b64)?;
+    if nonce.len() != 12 {
+        bail!("metadata nonce has the wrong length");
+    }
+    let ciphertext = BASE64.decode(data_b64)?;
+    let key = derive_meta_key(seed)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).context("aes key")?;
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
+        .map_err(|_| anyhow::anyhow!("metadata decryption failed"))?;
+    Ok(serde_json::from_slice(&plaintext)?)
+}
+
 /// Wrap an encrypted chunk in the RABTA1 shape the relay expects. Padding to
 /// the 64-byte minimum is ignored on the way back.
 pub fn wrap_container(salt: &[u8; 16], nonce: &[u8; 12], ciphertext: &[u8]) -> Vec<u8> {
@@ -236,6 +294,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn metadata_roundtrip_and_legacy() {
+        let seed = [9u8; 32];
+        let plain = json!({"k": "f", "p": "secret name.txt", "m": 5});
+        let sealed = encrypt_meta(&seed, &plain).unwrap();
+        assert!(sealed.get("p").is_none());
+        assert_eq!(decrypt_meta(&seed, &sealed).unwrap(), plain);
+        // A different key cannot read it.
+        assert!(decrypt_meta(&[8u8; 32], &sealed).is_err());
+        // Payloads written by older versions are plaintext.
+        assert_eq!(decrypt_meta(&seed, &plain).unwrap(), plain);
     }
 
     #[test]

@@ -373,13 +373,14 @@ sudo systemctl enable --now syncku@/home/me/notes.service
 
 ## Security
 
-- Chunks are encrypted with a key derived from the folder private key; the relay
-  cannot read them.
+- Chunks and event metadata are encrypted with keys derived from the folder
+  private key; the relay cannot read file contents, paths, sizes, mtimes or
+  machine tags.
 - Events are signed with Ed25519 and verified before use. Events from other
   owners are ignored.
-- Metadata (paths, sizes, mtimes, machine tags) is visible to the relay. If
-  filenames are sensitive, encrypt the folder before syncing or use a private
-  relay.
+- What the relay still sees: the owner public key, labels (random machine tags
+  and content hashes), timestamps, event sizes and blob hashes. Use a private
+  relay if even that is too much.
 - There is no forward secrecy: the same private key decrypts old events.
 
 ## Troubleshooting

@@ -21,6 +21,9 @@ pub fn make_envelope(
 ) -> Result<Value> {
     let created_at = now_secs();
     let expires_at = created_at + ttl;
+    // Everything in `data` (paths, sizes, mtimes, tags) is sealed with the
+    // folder key; the relay only sees the envelope around it.
+    let data = crypto::encrypt_meta(&signing.to_bytes(), &data)?;
     let mut fields = Map::new();
     fields.insert("blobs".into(), json!(blobs));
     fields.insert("collection".into(), json!("syncku/v1"));
@@ -90,6 +93,12 @@ fn select_fields(envelope: &Value) -> Result<Value> {
         fields.insert(key.to_string(), value.clone());
     }
     Ok(Value::Object(fields))
+}
+
+/// The event's `data`, decrypted with the folder key.
+pub fn event_data(envelope: &Value, signing: &SigningKey) -> Result<Value> {
+    let data = envelope.get("data").context("event missing data")?;
+    crypto::decrypt_meta(&signing.to_bytes(), data)
 }
 
 pub fn event_created_at(envelope: &Value) -> i64 {
@@ -258,13 +267,16 @@ mod tests {
         let envelope = make_envelope(
             &signing,
             "ed25519:aa",
-            data,
+            data.clone(),
             vec!["machine:bb".to_string()],
             vec![],
             3600,
         )
         .unwrap();
         verify_envelope(&envelope, &verifying).unwrap();
+        // The payload is sealed: the path is not visible in the envelope.
+        assert!(envelope["data"].get("p").is_none());
+        assert_eq!(event_data(&envelope, &signing).unwrap(), data);
     }
 
     #[test]
