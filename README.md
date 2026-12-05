@@ -195,6 +195,9 @@ A separate file event announces the finished file and its chunk count. File
 events, delete events, directory events, and repair requests all carry the
 `meta` label, so pulling metadata does not download chunk payloads.
 
+A file is announced only after it has been unchanged for 100 seconds, so a
+download or editor save in progress is not synced halfway through.
+
 ### On-demand transfer
 
 Only metadata leaves a machine until another machine asks for the content:

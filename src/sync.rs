@@ -26,6 +26,9 @@ const CHUNK_PAGE: u32 = 10;
 const MAX_PAGES: u32 = 100_000;
 // Ask online peers to re-publish missing chunks at most this often.
 const REPAIR_INTERVAL: i64 = 600;
+// Wait this long after a file's last modification before announcing it, so
+// half-written files are not synced mid-write.
+const SETTLE_SECS: i64 = 100;
 const TRANSFER_TEMPLATE: &str =
     "{spinner:.green} {msg} [{bar:28.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})";
 
@@ -268,6 +271,10 @@ impl SyncCtx {
                 if existing.size == size && existing.mtime_ns == mtime_ns {
                     continue;
                 }
+            }
+            if !is_settled(util::now_secs(), mtime) {
+                debug!("{} modified recently, waiting", rel.display());
+                continue;
             }
             match self.publish_file(path, &rel_str, size, mtime, mtime_ns) {
                 Ok(true) => published = true,
@@ -1313,6 +1320,12 @@ impl SyncCtx {
     }
 }
 
+/// A file is settled once it has been quiet for SETTLE_SECS. A future mtime
+/// (clock skew) counts as settled instead of waiting for the clock to catch up.
+fn is_settled(now: i64, mtime: i64) -> bool {
+    mtime > now || now - mtime >= SETTLE_SECS
+}
+
 fn print_limited(label: &str, items: &[String]) {
     const LIMIT: usize = 20;
     for rel in items.iter().take(LIMIT) {
@@ -1606,6 +1619,16 @@ mod tests {
         assert_eq!(wanted_chunks(&[], 3), vec![0, 1, 2]);
         assert_eq!(wanted_chunks(&[2, 0, 2, 9], 3), vec![0, 2]);
         assert_eq!(wanted_chunks(&[0], 0), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn settle_window_waits_for_quiet_files() {
+        let now = 1_000_000;
+        assert!(!is_settled(now, now));
+        assert!(!is_settled(now, now - SETTLE_SECS + 1));
+        assert!(is_settled(now, now - SETTLE_SECS));
+        assert!(is_settled(now, now - 10_000));
+        assert!(is_settled(now, now + 60));
     }
 
     #[test]
