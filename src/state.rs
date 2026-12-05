@@ -110,4 +110,44 @@ impl State {
         fs::create_dir_all(Self::partial_dir(folder))?;
         Ok(())
     }
+
+    /// Drop tombstones older than `retention` seconds, except paths whose
+    /// delete is still waiting to be applied. Returns how many were removed.
+    pub fn prune_tombstones(&mut self, now: i64, retention: i64) -> usize {
+        let State {
+            tombstones,
+            pending_file_deletes,
+            pending_dir_deletes,
+            ..
+        } = self;
+        let before = tombstones.len();
+        tombstones.retain(|path, tomb| {
+            now.saturating_sub(tomb.mtime) < retention
+                || pending_file_deletes.contains_key(path)
+                || pending_dir_deletes.contains(path)
+        });
+        before - tombstones.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_recent_and_pending_tombstones() {
+        let mut state = State {
+            tombstones: HashMap::from([
+                ("old.txt".to_string(), Tombstone { mtime: 1, tag: "a".to_string() }),
+                ("recent.txt".to_string(), Tombstone { mtime: 900, tag: "a".to_string() }),
+                ("pending.txt".to_string(), Tombstone { mtime: 1, tag: "a".to_string() }),
+            ]),
+            pending_dir_deletes: HashSet::from(["pending.txt".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(state.prune_tombstones(1_000, 500), 1);
+        assert!(state.tombstones.contains_key("recent.txt"));
+        assert!(state.tombstones.contains_key("pending.txt"));
+        assert!(!state.tombstones.contains_key("old.txt"));
+    }
 }

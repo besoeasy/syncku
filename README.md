@@ -247,7 +247,8 @@ tombstones.
 Last writer wins, ordered by `(mtime, machine tag)`. Deletions leave tombstones
 with the deletion time and tag, so an old copy that reappears on a peer cannot
 resurrect a deleted file. If a file is deleted and re-created by the same
-machine, the re-creation wins.
+machine, the re-creation wins. Tombstones are kept for 30 days; a machine
+offline longer than that could bring back a deleted file.
 
 A pull never throws away an unsynced local edit: if the file on disk changed
 since the last sync and its content differs from the incoming version, the

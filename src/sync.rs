@@ -40,6 +40,9 @@ const MANIFEST_MIN_INTERVAL: u64 = 60;
 const MANIFEST_MAX_INTERVAL: u64 = 20 * 60;
 // Leave room for the envelope around a manifest page.
 const MANIFEST_PAGE_BUDGET: usize = event::MAX_EVENT_BYTES - 5_000;
+// Drop tombstones after this long so state and manifests stay bounded. A
+// peer offline longer than this could resurrect a deleted file.
+const TOMBSTONE_RETENTION: i64 = 30 * 24 * 3600;
 const TRANSFER_TEMPLATE: &str =
     "{spinner:.green} {msg} [{bar:28.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})";
 
@@ -1608,6 +1611,12 @@ impl SyncCtx {
         let due = elapsed >= heartbeat;
         if !due && !(changed && elapsed >= MANIFEST_MIN_INTERVAL) {
             return Ok(());
+        }
+        let pruned = self
+            .state
+            .prune_tombstones(util::now_secs(), TOMBSTONE_RETENTION);
+        if pruned > 0 {
+            info!("pruned {} old tombstone(s)", pruned);
         }
         let entries = manifest::local_entries(&self.state, &self.machine.tag);
         let root = manifest::root(&entries);
