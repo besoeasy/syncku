@@ -1,177 +1,35 @@
-name: publish
+name: freebsd
+
+# cargo-dist (release.yml) handles macOS, Windows and Linux. FreeBSD is not a
+# cargo-dist target, so it is built separately in a FreeBSD VM and attached to
+# the release that cargo-dist publishes.
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the FreeBSD binary to
+        required: true
+        type: string
 
 concurrency:
-  group: publish
+  group: freebsd-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  prepare:
+  freebsd:
     runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
 
-      - name: Resolve release tag
-        id: version
-        run: |
-          set -euo pipefail
-          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
-          if [ -z "$VERSION" ]; then
-            echo "::error::could not read version from Cargo.toml"
-            exit 1
-          fi
-          TAG="$VERSION"
-          if ! printf '%s' "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::version '$TAG' in Cargo.toml must look like X.Y.Z"
-            exit 1
-          fi
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "::error::tag '$TAG' already exists; bump the version in Cargo.toml"
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Releasing $TAG from $GITHUB_SHA"
-
-      - name: Build release notes from recent commits
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          PREV="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-          {
-            echo "## Changes"
-            echo
-            if [ -n "$PREV" ]; then
-              echo "Commits since \`$PREV\`:"
-              echo
-              git log "$PREV..HEAD" --no-merges \
-                --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H))"
-            else
-              echo "Recent commits:"
-              echo
-              git log -20 --no-merges \
-                --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H))"
-            fi
-            echo
-            echo
-            echo "## Binaries"
-            echo
-            echo "| OS | Arch | Asset |"
-            echo "| --- | --- | --- |"
-            echo '| Linux (static, musl) | amd64 | `syncku-linux-amd64` |'
-            echo '| Linux (static, musl) | arm64 | `syncku-linux-arm64` |'
-            echo '| macOS | amd64 | `syncku-macos-amd64` |'
-            echo '| macOS | arm64 | `syncku-macos-arm64` |'
-            echo '| Windows | amd64 | `syncku-windows-amd64.exe` |'
-            echo '| Windows | arm64 | `syncku-windows-arm64.exe` |'
-            echo '| FreeBSD | amd64 | `syncku-freebsd-amd64` |'
-            echo
-            echo "Quick install on Linux or macOS (pick the asset for your platform):"
-            echo
-            echo '```bash'
-            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/syncku-linux-amd64 -o syncku"
-            echo "chmod +x syncku"
-            echo '```'
-            echo
-            echo "On Windows, download \`syncku-windows-amd64.exe\` from the assets."
-            echo
-            echo "Verify with \`sha256sum -c SHA256SUMS\` (\`shasum -a 256 -c SHA256SUMS\` on macOS)."
-          } > NOTES.md
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-notes
-          path: NOTES.md
-          if-no-files-found: error
-
-  binaries:
-    name: ${{ matrix.name }}
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-amd64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            asset: syncku-linux-amd64
-            exe: ""
-            musl: true
-          - name: linux-arm64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            asset: syncku-linux-arm64
-            exe: ""
-            musl: true
-          - name: macos-amd64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            asset: syncku-macos-amd64
-            exe: ""
-            musl: false
-          - name: macos-arm64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            asset: syncku-macos-arm64
-            exe: ""
-            musl: false
-          - name: windows-amd64
-            runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: syncku-windows-amd64.exe
-            exe: ".exe"
-            musl: false
-          - name: windows-arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            asset: syncku-windows-arm64.exe
-            exe: ".exe"
-            musl: false
-          - name: freebsd-amd64
-            runner: ubuntu-latest
-            target: x86_64-unknown-freebsd
-            asset: syncku-freebsd-amd64
-            exe: ""
-            musl: false
-            vm: freebsd
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust target
-        if: ${{ !matrix.vm }}
-        run: rustup target add ${{ matrix.target }}
-
-      - name: Install musl toolchain
-        if: matrix.musl
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools
-
-      - name: Build static binary (musl)
-        if: matrix.musl
-        env:
-          CC: musl-gcc
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Build binary
-        if: ${{ !matrix.musl && !matrix.vm }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Build binary (FreeBSD VM)
-        if: matrix.vm == 'freebsd'
+      - name: Build on FreeBSD
         uses: vmactions/freebsd-vm@v1
         with:
           usesh: true
@@ -183,47 +41,11 @@ jobs:
             cp "$CARGO_TARGET_DIR/release/syncku" syncku-freebsd-amd64
             chmod +x syncku-freebsd-amd64
 
-      - name: Stage binary
-        if: ${{ !matrix.vm }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp "target/${{ matrix.target }}/release/syncku${{ matrix.exe }}" "${{ matrix.asset }}"
-          chmod +x "${{ matrix.asset }}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.name }}
-          path: ${{ matrix.asset }}
-          if-no-files-found: error
-
-  release:
-    name: release
-    needs: [prepare, binaries]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-
-      - name: Combine checksums
-        run: |
-          set -euo pipefail
-          cd dist
-          sha256sum syncku-* > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Create GitHub release
+      - name: Attach binary to the release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" \
-            --target "$GITHUB_SHA" \
-            --title "$TAG" \
-            --notes-file dist/NOTES.md \
-            dist/syncku-* dist/SHA256SUMS
+          sha256sum syncku-freebsd-amd64 > syncku-freebsd-amd64.sha256
+          gh release upload "$TAG" syncku-freebsd-amd64 syncku-freebsd-amd64.sha256 --clobber
