@@ -62,6 +62,10 @@ cargo build --release
 # binary at target/release/syncku
 ```
 
+If you installed with the shell or PowerShell installer, a `syncku-update`
+helper is installed next to the binary; run it to fetch and install the latest
+release. Otherwise, download the new release or re-run the installer.
+
 The binary is self-contained.
 
 ## Quick start
