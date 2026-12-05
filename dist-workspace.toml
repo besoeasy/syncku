@@ -20,3 +20,8 @@ targets = [
 ]
 # Where to host releases
 hosting = "github"
+
+# Build Windows ARM64 natively on GitHub's ARM Windows runner instead of
+# cross-compiling with cargo-xwin (ring fails to cross-compile under xwin).
+[dist.github-custom-runners]
+aarch64-pc-windows-msvc = "windows-11-arm"
