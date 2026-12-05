@@ -389,14 +389,14 @@ sudo systemctl enable --now syncku@/home/me/notes.service
 
 ## Development
 
-The demo GIF at the top of this README is generated from a scripted terminal
-session with [VHS](https://github.com/charmbracelet/vhs):
+Build and test with Cargo:
 
 ```bash
-vhs demo/demo.tape     # writes docs/demo.gif
+cargo test
+cargo build --release
 ```
 
-It needs `vhs`, `ttyd`, `ffmpeg` and `syncku` on `PATH`.
+The binary is at `target/release/syncku`.
 
 ## Contributing
 
