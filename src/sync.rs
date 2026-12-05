@@ -64,6 +64,10 @@ pub struct SyncCtx {
     pub ignore: util::IgnoreRules,
     /// Allow a scan to delete most tracked paths (set by --force-deletes).
     pub force_deletes: bool,
+    /// Ids already handled at the pull boundary. The cursor re-lists the last
+    /// second to avoid gaps, so without this the newest event would replay on
+    /// every cycle (a repair request, for example, re-serving its chunks).
+    seen_at_last: HashSet<String>,
     /// Newest complete manifest received from each peer, keyed by tag.
     peer_manifests: HashMap<String, PeerManifest>,
     /// Manifest pages being assembled from peers.
@@ -175,6 +179,7 @@ impl SyncCtx {
             last_activity: Instant::now(),
             ignore,
             force_deletes: false,
+            seen_at_last: HashSet::new(),
             peer_manifests: HashMap::new(),
             manifest_assembler: manifest::Assembler::new(),
             manifest_dirty: false,
@@ -694,6 +699,7 @@ impl SyncCtx {
         let previous_last = self.state.last_created_at;
         let since = previous_last.saturating_sub(1);
         let mut max_created = previous_last;
+        let mut boundary_ids: HashSet<String> = std::mem::take(&mut self.seen_at_last);
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut pages = 0u32;
@@ -725,8 +731,22 @@ impl SyncCtx {
 
             for envelope in events {
                 let created = event::event_created_at(&envelope);
+                let id = envelope
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                // The boundary second is listed again on the next pull; skip
+                // the events already handled there.
+                if created == previous_last && self.seen_at_last.contains(&id) {
+                    continue;
+                }
                 if created > max_created {
                     max_created = created;
+                    boundary_ids.clear();
+                }
+                if created == max_created && !id.is_empty() {
+                    boundary_ids.insert(id);
                 }
                 if let Err(e) = event::verify_envelope(&envelope, &self.verifying) {
                     warn!("ignoring invalid event: {:#}", e);
@@ -770,6 +790,7 @@ impl SyncCtx {
         }
 
         debug!("pull: {} page(s) of events", pages);
+        self.seen_at_last = boundary_ids;
         self.state.last_created_at = max_created;
         if self.manifest_dirty {
             self.manifest_dirty = false;
