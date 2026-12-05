@@ -123,6 +123,7 @@ Commands
 
 Options
   FOLDER            folder to work on (default: current directory)
+  --force-deletes   allow a scan to delete most tracked files
   -v, --verbose     debug logs (-vv for trace)
   -q, --quiet       only warnings and errors
 ```

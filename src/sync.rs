@@ -44,6 +44,8 @@ pub struct SyncCtx {
     pub idle_timeout: Duration,
     pub last_activity: Instant,
     pub ignore: util::IgnoreRules,
+    /// Allow a scan to delete most tracked paths (set by --force-deletes).
+    pub force_deletes: bool,
     _lock: File,
 }
 
@@ -117,6 +119,7 @@ impl SyncCtx {
             idle_timeout,
             last_activity: Instant::now(),
             ignore,
+            force_deletes: false,
             _lock: lock,
         })
     }
@@ -181,6 +184,7 @@ impl SyncCtx {
         self.ignore = util::IgnoreRules::load(&self.folder)?;
         debug!("scanning {}", self.folder.display());
         let mut published = false;
+        let mut scan_complete = true;
         let mut seen_files: HashSet<String> = HashSet::new();
         let mut seen_dirs: HashSet<String> = HashSet::new();
         let folder = self.folder.clone();
@@ -223,6 +227,9 @@ impl SyncCtx {
                 Ok(e) => e,
                 Err(e) => {
                     warn!("walk error: {}", e);
+                    // Part of the tree could not be read, so files may be
+                    // missing from seen_files only because we never got there.
+                    scan_complete = false;
                     continue;
                 }
             };
@@ -255,17 +262,20 @@ impl SyncCtx {
             if !entry.file_type().is_file() {
                 continue;
             }
+            let rel_str = util::encode_rel_path(rel);
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(e) => {
+                    // The entry exists but cannot be read right now. Treat it
+                    // as seen so a transient error never turns into a delete.
                     warn!("metadata {}: {}", path.display(), e);
+                    seen_files.insert(rel_str);
                     continue;
                 }
             };
             let size = meta.len();
             let mtime = mtime_of(&meta);
             let mtime_ns = mtime_ns_of(&meta);
-            let rel_str = util::encode_rel_path(rel);
             seen_files.insert(rel_str.clone());
             if let Some(existing) = self.state.files.get(&rel_str) {
                 if existing.size == size && existing.mtime_ns == mtime_ns {
@@ -284,41 +294,62 @@ impl SyncCtx {
         }
 
         let nested_roots = nested_roots.into_inner();
-        let missing_files: Vec<String> = self
-            .state
-            .files
-            .keys()
-            .filter(|key| {
-                !seen_files.contains(*key)
-                    && !under_prefix(key, &nested_roots)
-                    && !self.is_ignored_rel(key, false)
-            })
-            .cloned()
-            .collect();
-        for rel in missing_files {
-            match self.publish_delete(&rel) {
-                Ok(true) => published = true,
-                Ok(false) => {}
-                Err(e) => warn!("delete {}: {:#}", rel, e),
-            }
+        if !scan_complete {
+            warn!("scan incomplete, skipping delete detection this cycle");
         }
+        let missing_files: Vec<String> = if scan_complete {
+            self.state
+                .files
+                .keys()
+                .filter(|key| {
+                    !seen_files.contains(*key)
+                        && !under_prefix(key, &nested_roots)
+                        && !self.is_ignored_rel(key, false)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let missing_dirs: Vec<String> = self
-            .state
-            .dirs
-            .iter()
-            .filter(|key| {
-                !seen_dirs.contains(*key)
-                    && !under_prefix(key, &nested_roots)
-                    && !self.is_ignored_rel(key, true)
-            })
-            .cloned()
-            .collect();
-        for rel in missing_dirs {
-            match self.publish_dir_delete(&rel) {
-                Ok(true) => published = true,
-                Ok(false) => {}
-                Err(e) => warn!("delete dir {}: {:#}", rel, e),
+        let missing_dirs: Vec<String> = if scan_complete {
+            self.state
+                .dirs
+                .iter()
+                .filter(|key| {
+                    !seen_dirs.contains(*key)
+                        && !under_prefix(key, &nested_roots)
+                        && !self.is_ignored_rel(key, true)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let deletes = missing_files.len() + missing_dirs.len();
+        let tracked = self.state.files.len() + self.state.dirs.len();
+        if deletes > 0 && !self.force_deletes && deletes_look_suspicious(deletes, tracked) {
+            warn!(
+                "refusing to delete {} of {} tracked paths in one scan; \
+                 if this is intended, re-run with --force-deletes",
+                deletes, tracked
+            );
+        } else {
+            for rel in missing_files {
+                match self.publish_delete(&rel) {
+                    Ok(true) => published = true,
+                    Ok(false) => {}
+                    Err(e) => warn!("delete {}: {:#}", rel, e),
+                }
+            }
+
+            for rel in missing_dirs {
+                match self.publish_dir_delete(&rel) {
+                    Ok(true) => published = true,
+                    Ok(false) => {}
+                    Err(e) => warn!("delete dir {}: {:#}", rel, e),
+                }
             }
         }
 
@@ -1349,6 +1380,13 @@ fn under_prefix(key: &str, prefixes: &[String]) -> bool {
     })
 }
 
+/// Deleting most of what is tracked is more likely a mistake (emptied folder,
+/// broken mount, wrong path) than an intentional cleanup.
+fn deletes_look_suspicious(missing: usize, tracked: usize) -> bool {
+    const MIN_TRACKED: usize = 10;
+    tracked > MIN_TRACKED && missing * 2 > tracked
+}
+
 fn version_newer(m1: i64, t1: &str, m2: i64, t2: &str) -> bool {
     m1 > m2 || (m1 == m2 && t1 > t2)
 }
@@ -1619,6 +1657,16 @@ mod tests {
         assert_eq!(wanted_chunks(&[], 3), vec![0, 1, 2]);
         assert_eq!(wanted_chunks(&[2, 0, 2, 9], 3), vec![0, 2]);
         assert_eq!(wanted_chunks(&[0], 0), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn mass_delete_guard() {
+        assert!(!deletes_look_suspicious(0, 0));
+        assert!(!deletes_look_suspicious(1, 5));
+        assert!(!deletes_look_suspicious(5, 10));
+        assert!(!deletes_look_suspicious(50, 100));
+        assert!(deletes_look_suspicious(51, 100));
+        assert!(deletes_look_suspicious(10, 11));
     }
 
     #[test]

@@ -29,6 +29,10 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
+    /// Allow a scan to delete most tracked files (when the folder was really emptied)
+    #[arg(long)]
+    force_deletes: bool,
+
     /// Show debug logs (-vv for trace)
     #[arg(long, short = 'v', global = true, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -70,6 +74,7 @@ fn main() -> Result<()> {
     let Cli {
         folder: top_folder,
         command,
+        force_deletes,
         verbose,
         quiet,
     } = Cli::parse();
@@ -101,7 +106,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Verify { .. }) => sync::verify_folder(&folder),
-        None => run_sync(folder),
+        None => run_sync(folder, force_deletes),
     }
 }
 
@@ -153,7 +158,7 @@ fn init(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_sync(folder: PathBuf) -> Result<()> {
+fn run_sync(folder: PathBuf, force_deletes: bool) -> Result<()> {
     if !folder.exists() {
         bail!("folder does not exist: {}", folder.display());
     }
@@ -176,5 +181,6 @@ fn run_sync(folder: PathBuf) -> Result<()> {
         Duration::from_secs(idle_secs)
     };
     let mut ctx = SyncCtx::new(folder, config, machine, idle_timeout)?;
+    ctx.force_deletes = force_deletes;
     ctx.run()
 }
