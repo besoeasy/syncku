@@ -18,6 +18,7 @@ use crate::crypto;
 use crate::event;
 use crate::rabta::Rabta;
 use crate::state::{FileState, PendingFile, State, Tombstone};
+use crate::trash;
 use crate::util::{self, CHUNK_SIZE};
 
 const PULL_PAGE: u32 = 100;
@@ -136,6 +137,9 @@ impl SyncCtx {
         let mut idle_cycles = 0u32;
         loop {
             let started = Instant::now();
+            if let Err(e) = trash::prune(&self.folder, util::now_secs()) {
+                debug!("trash prune failed: {:#}", e);
+            }
             let mut activity = false;
             match self.scan_and_publish() {
                 Ok(changed) => activity |= changed,
@@ -881,8 +885,10 @@ impl SyncCtx {
 
         if total == 0 {
             util::ensure_parent(&local_path)?;
-            if local_path.is_file() {
-                self.preserve_local_conflict(path, &local_path, file_hash)?;
+            if local_path.is_file()
+                && !self.preserve_local_conflict(path, &local_path, file_hash)?
+            {
+                trash::trash_file(&self.folder, path, &local_path)?;
             }
             fs::write(&local_path, b"")?;
             set_mtime(&local_path, mtime)?;
@@ -1138,7 +1144,7 @@ impl SyncCtx {
                 fs::remove_dir(&final_path)
                     .with_context(|| format!("replace directory {}", final_path.display()))?;
             } else if !self.preserve_local_conflict(path, &final_path, file_hash)? {
-                fs::remove_file(&final_path)?;
+                trash::trash_file(&self.folder, path, &final_path)?;
             }
         }
         fs::rename(&partial_path, &final_path)?;
@@ -1228,7 +1234,13 @@ impl SyncCtx {
             if local_mtime == mtime && self.machine.tag.as_str() > tag {
                 return Ok(());
             }
-            fs::remove_file(&local_path)?;
+            match trash::trash_file(&self.folder, path, &local_path) {
+                Ok(_) => {}
+                Err(e) => warn!("could not trash {}: {:#}; deleting", path, e),
+            }
+            if local_path.exists() {
+                fs::remove_file(&local_path)?;
+            }
             info!("deleted {}", path);
         }
         if let Some(existing) = self.state.files.remove(path) {
@@ -1716,6 +1728,8 @@ pub fn print_status(folder: &Path) -> Result<()> {
         .filter(|key| key.contains(CONFLICT_MARKER))
         .count();
     println!("conflicts:    {}", conflicts);
+    let trashed = trash::list(folder).map(|entries| entries.len()).unwrap_or(0);
+    println!("trash:        {}", trashed);
     Ok(())
 }
 

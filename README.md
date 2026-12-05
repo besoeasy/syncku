@@ -120,6 +120,7 @@ Commands
   status     show config, identity and state, then exit
   verify     check files against the last synced state using hashes
   new-tag    generate a new machine tag, then exit
+  restore    list trashed files, or restore one with --path
 
 Options
   FOLDER            folder to work on (default: current directory)
@@ -232,6 +233,20 @@ local copy is kept next to it as
 `name.sync-conflict-<machine>-<time>.ext` before the pulled version is
 installed. Conflict copies are ordinary files, so they sync to the other
 machines too; `syncku status` counts them.
+
+### Trash
+
+Files removed by a remote delete event, and old versions replaced by a pull,
+are moved to `.syncku/trash/` instead of being destroyed. The trash is pruned
+automatically after **48 hours**. It lives inside the sync folder, so it takes
+disk space and is never synced.
+
+```bash
+syncku restore ~/notes                    # list entries: age, size, path
+syncku restore ~/notes --path docs/a.md   # restore the newest copy
+```
+
+Restoring never overwrites an existing file; move it away first.
 
 ### Empty directories
 

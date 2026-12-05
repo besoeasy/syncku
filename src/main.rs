@@ -4,6 +4,7 @@ mod event;
 mod rabta;
 mod state;
 mod sync;
+mod trash;
 mod util;
 
 use anyhow::{bail, Context, Result};
@@ -68,6 +69,15 @@ enum Command {
         #[arg(value_name = "FOLDER")]
         folder: Option<PathBuf>,
     },
+    /// List trashed files, or restore one
+    Restore {
+        /// Folder to restore into (defaults to the current directory)
+        #[arg(value_name = "FOLDER")]
+        folder: Option<PathBuf>,
+        /// Trashed path to restore (lists the trash when omitted)
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -79,17 +89,22 @@ fn main() -> Result<()> {
         quiet,
     } = Cli::parse();
 
-    let (command, sub_folder) = match command {
+    let (command, sub_folder, restore_path) = match command {
         Some(command) => {
             let folder = match &command {
                 Command::Init { folder }
                 | Command::Status { folder }
                 | Command::Verify { folder }
-                | Command::NewTag { folder } => folder.clone(),
+                | Command::NewTag { folder }
+                | Command::Restore { folder, .. } => folder.clone(),
             };
-            (Some(command), folder)
+            let restore_path = match &command {
+                Command::Restore { path, .. } => path.clone(),
+                _ => None,
+            };
+            (Some(command), folder, restore_path)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let folder = sub_folder
         .or(top_folder)
@@ -106,6 +121,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Verify { .. }) => sync::verify_folder(&folder),
+        Some(Command::Restore { .. }) => restore(&folder, restore_path.as_deref()),
         None => run_sync(folder, force_deletes),
     }
 }
@@ -156,6 +172,78 @@ fn init(folder: &Path) -> Result<()> {
     println!("relay:       {}", config.relay_base());
     println!("copy syncku.json to the same folder on other machines to join");
     Ok(())
+}
+
+fn restore(folder: &Path, path: Option<&str>) -> Result<()> {
+    let _lock = lock_folder(folder)?;
+    let now = util::now_secs();
+    trash::prune(folder, now)?;
+    match path {
+        None => {
+            let entries = trash::list(folder)?;
+            if entries.is_empty() {
+                println!("trash is empty");
+                return Ok(());
+            }
+            for entry in entries {
+                println!(
+                    "{:>5} ago  {:>9}  {}",
+                    human_age(now - entry.at),
+                    human_size(entry.size),
+                    util::decode_rel_path(&entry.path).display()
+                );
+            }
+            Ok(())
+        }
+        Some(path) => {
+            let rel = util::encode_rel_path(Path::new(path));
+            let dest = trash::restore(folder, &rel, now)?;
+            println!("restored {}", dest.display());
+            Ok(())
+        }
+    }
+}
+
+/// Hold the folder lock while `restore` moves files, so a running sync cannot
+/// race it.
+fn lock_folder(folder: &Path) -> Result<std::fs::File> {
+    crate::state::State::prepare_dirs(folder)?;
+    let path = crate::state::State::lock_path(folder);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    if lock.try_lock().is_err() {
+        bail!(
+            "another syncku instance is already running in {}",
+            folder.display()
+        );
+    }
+    Ok(lock)
+}
+
+fn human_age(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn run_sync(folder: PathBuf, force_deletes: bool) -> Result<()> {
