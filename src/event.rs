@@ -204,15 +204,25 @@ pub fn delete_data(tag: &str, path: &str, mtime: i64) -> Value {
     })
 }
 
-pub fn repair_data(tag: &str, path: &str, file_hash: &str, missing: &[u32]) -> Value {
-    json!({
+pub fn repair_data(
+    tag: &str,
+    path: &str,
+    file_hash: &str,
+    missing: &[u32],
+    target: Option<&str>,
+) -> Value {
+    let mut data = json!({
         "v": 1,
         "k": "r",
         "t": tag,
         "p": path,
         "fh": file_hash,
         "miss": missing,
-    })
+    });
+    if let Some(target) = target {
+        data["to"] = json!(target);
+    }
+    data
 }
 
 pub fn dir_data(tag: &str, path: &str, mtime: i64) -> Value {

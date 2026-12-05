@@ -222,6 +222,26 @@ chunks all travel as signed events through the relay. `syncku verify` hashes
 the folder against the last synced state to report changed, missing or new
 files.
 
+### State manifests and reconciliation
+
+Events are ephemeral, so a machine that was offline longer than the TTL would
+otherwise never learn what it missed. Every machine therefore publishes a
+**state manifest**: a signed, paged list of every file version it has
+(path, hash, size, mtime, machine tag) plus its tombstones. Each page is a
+normal Rabta event, and the whole list has a root hash, so a peer only trusts
+a complete snapshot.
+
+Manifests are republished after changes (rate limited) and as a heartbeat at
+least every 20 minutes while a machine runs - more often when the relay TTL is
+short. A returning machine pulls them, merges every peer's claims per path by
+`(mtime, machine tag)`, and queues the paths where the winner differs from its
+own state. Transfers run one file at a time in random order, and a repair
+request can be addressed to the machine whose manifest claims the file, so
+peers do not all re-publish the same chunks.
+
+Directories still travel as directory events; the manifest covers files and
+tombstones.
+
 ### Conflict resolution
 
 Last writer wins, ordered by `(mtime, machine tag)`. Deletions leave tombstones
@@ -312,9 +332,9 @@ itself is a normal file and can be synced like any other file.
 
 ## Relay notes
 
-- Events are ephemeral. A machine that was offline longer than the TTL can still
-  catch up as long as at least one machine with the data is online: it publishes
-  repair requests and the online peer re-publishes the chunks.
+- Events are ephemeral. A machine that was offline longer than the TTL catches
+  up from the periodic state manifests as long as at least one machine is
+  online; missing chunks are then re-requested and re-published by a peer.
 - Keep clocks roughly in sync; Rabta rejects `created_at` timestamps in its
   future.
 - Any Rabta relay works. Point `relay` at your own node if you prefer.

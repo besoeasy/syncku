@@ -32,6 +32,9 @@ pub struct FileState {
     #[serde(default)]
     pub mtime_ns: i64,
     pub hash: String,
+    /// Machine tag of the version's author, used for conflict ordering.
+    #[serde(default)]
+    pub tag: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -53,6 +56,9 @@ pub struct PendingFile {
     pub tag: String,
     #[serde(default)]
     pub last_repair_at: i64,
+    /// Machine the repair request should be addressed to, if known.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 /// A file whose delete event arrived but that could not be removed locally.

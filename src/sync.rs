@@ -4,9 +4,10 @@ use base64::Engine;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
+use rand::seq::SliceRandom;
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use walkdir::WalkDir;
 use crate::config::{Config, Machine};
 use crate::crypto;
 use crate::event;
+use crate::manifest;
 use crate::rabta::Rabta;
 use crate::state::{FileState, PendingDelete, PendingFile, State, Tombstone};
 use crate::trash;
@@ -32,6 +34,12 @@ const REPAIR_INTERVAL: i64 = 600;
 const SETTLE_SECS: i64 = 100;
 /// Marks files kept when a pull would overwrite an unsynced local edit.
 const CONFLICT_MARKER: &str = ".sync-conflict-";
+// Republish the state manifest at most this often after a change, and at
+// least this often so peers returning from offline can reconcile.
+const MANIFEST_MIN_INTERVAL: u64 = 60;
+const MANIFEST_MAX_INTERVAL: u64 = 20 * 60;
+// Leave room for the envelope around a manifest page.
+const MANIFEST_PAGE_BUDGET: usize = event::MAX_EVENT_BYTES - 5_000;
 const TRANSFER_TEMPLATE: &str =
     "{spinner:.green} {msg} [{bar:28.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})";
 
@@ -49,7 +57,32 @@ pub struct SyncCtx {
     pub ignore: util::IgnoreRules,
     /// Allow a scan to delete most tracked paths (set by --force-deletes).
     pub force_deletes: bool,
+    /// Newest complete manifest received from each peer, keyed by tag.
+    peer_manifests: HashMap<String, PeerManifest>,
+    /// Manifest pages being assembled from peers.
+    manifest_assembler: manifest::Assembler,
+    manifest_dirty: bool,
+    last_manifest_at: Option<Instant>,
+    last_manifest_root: String,
     _lock: File,
+}
+
+struct PeerManifest {
+    gen: i64,
+    root: String,
+    entries: Vec<manifest::Entry>,
+}
+
+/// The winning claim for one path across every peer manifest.
+#[derive(Clone)]
+struct Claim {
+    kind: manifest::Kind,
+    hash: String,
+    size: u64,
+    mtime: i64,
+    tag: String,
+    /// Machine whose manifest made the claim, used to address repairs.
+    from: String,
 }
 
 impl SyncCtx {
@@ -123,6 +156,11 @@ impl SyncCtx {
             last_activity: Instant::now(),
             ignore,
             force_deletes: false,
+            peer_manifests: HashMap::new(),
+            manifest_assembler: manifest::Assembler::new(),
+            manifest_dirty: false,
+            last_manifest_at: None,
+            last_manifest_root: String::new(),
             _lock: lock,
         })
     }
@@ -149,6 +187,9 @@ impl SyncCtx {
             match self.pull() {
                 Ok(changed) => activity |= changed,
                 Err(e) => warn!("pull failed: {:#}", e),
+            }
+            if let Err(e) = self.maybe_publish_manifest(activity) {
+                warn!("manifest publish failed: {:#}", e);
             }
             if activity {
                 idle_cycles = 0;
@@ -445,8 +486,9 @@ impl SyncCtx {
         path: &str,
         file_hash: &str,
         missing: &[u32],
+        target: Option<&str>,
     ) -> Result<()> {
-        let data = event::repair_data(&self.machine.tag, path, file_hash, missing);
+        let data = event::repair_data(&self.machine.tag, path, file_hash, missing, target);
         let labels = event::repair_labels(&self.machine.tag, file_hash);
         let envelope = event::make_envelope(
             &self.signing,
@@ -529,6 +571,7 @@ impl SyncCtx {
                 mtime,
                 mtime_ns,
                 hash: fh_hex,
+                tag: self.machine.tag.clone(),
             },
         );
         self.state.tombstones.remove(rel);
@@ -633,6 +676,7 @@ impl SyncCtx {
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut pages = 0u32;
+        let mut reconciled = false;
 
         loop {
             pages += 1;
@@ -685,6 +729,7 @@ impl SyncCtx {
                     "r" => self.process_repair_event(data, tag),
                     "m" => self.process_dir_event(data, tag),
                     "x" => self.process_dir_delete_event(data, tag),
+                    "s" => self.process_manifest_event(data, tag),
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
@@ -705,19 +750,27 @@ impl SyncCtx {
 
         debug!("pull: {} page(s) of events", pages);
         self.state.last_created_at = max_created;
+        if self.manifest_dirty {
+            self.manifest_dirty = false;
+            match self.reconcile() {
+                Ok(changed) => reconciled = changed,
+                Err(e) => warn!("reconcile failed: {:#}", e),
+            }
+        }
         let retried = self.retry_pending()?;
         let dirs = self.retry_pending_dirs();
         let deletes = self.retry_pending_deletes()?;
-        Ok(max_created > previous_last || retried || dirs || deletes)
+        Ok(max_created > previous_last || retried || dirs || deletes || reconciled)
     }
 
     fn retry_pending(&mut self) -> Result<bool> {
-        let pending: Vec<(String, PendingFile)> = self
+        let mut pending: Vec<(String, PendingFile)> = self
             .state
             .pending
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        pending.shuffle(&mut rand::thread_rng());
         let mut changed = false;
         for (path, p) in pending {
             if self.is_ignored_rel(&path, false) || self.pending_is_stale(&path, &p) {
@@ -733,7 +786,9 @@ impl SyncCtx {
                 let missing: Vec<u32> =
                     (0..p.total).filter(|index| !have.contains(index)).collect();
                 if !missing.is_empty() {
-                    if let Err(e) = self.publish_repair(&path, &p.hash, &missing) {
+                    if let Err(e) =
+                        self.publish_repair(&path, &p.hash, &missing, p.target.as_deref())
+                    {
                         warn!("repair request failed: {:#}", e);
                     } else if let Some(entry) = self.state.pending.get_mut(&path) {
                         entry.last_repair_at = now;
@@ -746,6 +801,11 @@ impl SyncCtx {
                 Ok(true) => changed = true,
                 Ok(false) => {}
                 Err(e) => warn!("retry {}: {:#}", path, e),
+            }
+            if let Some(entry) = self.state.pending.get_mut(&path) {
+                // Address only the first repair; later ones broadcast in case
+                // the target machine went offline.
+                entry.target = None;
             }
         }
         Ok(changed)
@@ -860,6 +920,7 @@ impl SyncCtx {
                             have: vec![],
                             tag: tag.to_string(),
                             last_repair_at: 0,
+                            target: None,
                         },
                     );
                     return Ok(());
@@ -903,6 +964,7 @@ impl SyncCtx {
                     mtime,
                     mtime_ns: mtime_ns_of(&meta),
                     hash: file_hash.to_string(),
+                    tag: tag.to_string(),
                 },
             );
             self.state.tombstones.remove(path);
@@ -925,6 +987,7 @@ impl SyncCtx {
                         have: vec![],
                         tag: tag.to_string(),
                         last_repair_at: 0,
+                        target: None,
                     },
                 );
                 Ok(())
@@ -947,6 +1010,11 @@ impl SyncCtx {
             bail!("unsafe path in pending download: {}", path);
         }
         let was_pending = self.state.pending.contains_key(path);
+        let target = self
+            .state
+            .pending
+            .get(path)
+            .and_then(|entry| entry.target.clone());
         let partial_path =
             State::partial_dir(&self.folder).join(format!("{}.part", file_hash));
         util::ensure_parent(&partial_path)?;
@@ -1106,7 +1174,7 @@ impl SyncCtx {
                 total
             );
             if !was_pending {
-                if let Err(e) = self.publish_repair(path, file_hash, &missing) {
+                if let Err(e) = self.publish_repair(path, file_hash, &missing, target.as_deref()) {
                     warn!("repair request failed: {:#}", e);
                 }
             }
@@ -1135,6 +1203,7 @@ impl SyncCtx {
                     have,
                     tag: tag.to_string(),
                     last_repair_at,
+                    target: None,
                 },
             );
             return Ok(false);
@@ -1170,6 +1239,7 @@ impl SyncCtx {
                 mtime,
                 mtime_ns: mtime_ns_of(&meta),
                 hash: file_hash.to_string(),
+                tag: tag.to_string(),
             },
         );
         self.state.tombstones.remove(path);
@@ -1349,6 +1419,238 @@ impl SyncCtx {
         Ok(changed)
     }
 
+    fn process_manifest_event(&mut self, data: &Value, tag: &str) -> Result<()> {
+        let Some(page) = manifest::parse_page(data)? else {
+            return Ok(());
+        };
+        let Some(complete) = self.manifest_assembler.insert(
+            tag,
+            page,
+            util::now_secs(),
+            event::DEFAULT_TTL,
+        ) else {
+            return Ok(());
+        };
+        // A peer that stopped heartbeating ages out of the set.
+        let cutoff = util::now_secs() - event::DEFAULT_TTL;
+        self.peer_manifests.retain(|_, peer| peer.gen >= cutoff);
+        if let Some(existing) = self.peer_manifests.get(tag) {
+            if existing.root == complete.root || existing.gen > complete.gen {
+                return Ok(());
+            }
+        }
+        info!(
+            "received manifest from {} ({} entries)",
+            tag,
+            complete.entries.len()
+        );
+        self.peer_manifests.insert(
+            tag.to_string(),
+            PeerManifest {
+                gen: complete.gen,
+                root: complete.root,
+                entries: complete.entries,
+            },
+        );
+        self.manifest_dirty = true;
+        Ok(())
+    }
+
+    /// Merge every peer manifest with the local state and queue what the
+    /// winning versions say we are missing. Returns true when something moved.
+    fn reconcile(&mut self) -> Result<bool> {
+        let mut claims: HashMap<String, Claim> = HashMap::new();
+        for (tag, peer) in &self.peer_manifests {
+            for entry in &peer.entries {
+                let claim = Claim {
+                    kind: entry.kind,
+                    hash: entry.hash.clone(),
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    tag: entry.tag.clone(),
+                    from: tag.clone(),
+                };
+                match claims.get(&entry.path) {
+                    Some(best) if !claim_better(&claim, best) => {}
+                    _ => {
+                        claims.insert(entry.path.clone(), claim);
+                    }
+                }
+            }
+        }
+        let mut paths: Vec<String> = claims.keys().cloned().collect();
+        paths.shuffle(&mut rand::thread_rng());
+        let mut changed = false;
+        for path in paths {
+            let Some(claim) = claims.get(&path).cloned() else {
+                continue;
+            };
+            if self.is_ignored_rel(&path, false) || !self.claim_beats_local(&path, &claim) {
+                continue;
+            }
+            match claim.kind {
+                manifest::Kind::Tombstone => {
+                    changed |=
+                        self.apply_manifest_tombstone(&path, claim.mtime, &claim.tag)?;
+                }
+                manifest::Kind::File => {
+                    if self
+                        .state
+                        .pending
+                        .get(&path)
+                        .map(|entry| entry.hash == claim.hash)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let total = if claim.size == 0 {
+                        0
+                    } else {
+                        claim.size.div_ceil(CHUNK_SIZE as u64) as u32
+                    };
+                    self.state.pending.insert(
+                        path,
+                        PendingFile {
+                            hash: claim.hash,
+                            size: claim.size,
+                            mtime: claim.mtime,
+                            total,
+                            have: vec![],
+                            tag: claim.tag,
+                            last_repair_at: 0,
+                            target: Some(claim.from),
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Whether a manifest claim is newer than everything the local state
+    /// knows about the path.
+    fn claim_beats_local(&self, path: &str, claim: &Claim) -> bool {
+        let mut local_mtime = -1;
+        let mut local_tag = String::new();
+        let mut local_hash = String::new();
+        let mut local_tombstone = false;
+        if let Some(file) = self.state.files.get(path) {
+            local_mtime = file.mtime;
+            local_tag = if file.tag.is_empty() {
+                self.machine.tag.clone()
+            } else {
+                file.tag.clone()
+            };
+            local_hash = file.hash.clone();
+        }
+        if let Some(tomb) = self.state.tombstones.get(path) {
+            if tomb.mtime > local_mtime || (tomb.mtime == local_mtime && tomb.tag > local_tag) {
+                local_mtime = tomb.mtime;
+                local_tag = tomb.tag.clone();
+                local_tombstone = true;
+            } else if tomb.mtime == local_mtime && tomb.tag == local_tag {
+                local_tombstone = true;
+            }
+        }
+        if claim.mtime != local_mtime {
+            return claim.mtime > local_mtime;
+        }
+        if claim.tag != local_tag {
+            return claim.tag > local_tag;
+        }
+        match (claim.kind, local_tombstone) {
+            (manifest::Kind::Tombstone, false) => true,
+            (manifest::Kind::File, true) => false,
+            (manifest::Kind::File, false) => claim.hash < local_hash,
+            _ => false,
+        }
+    }
+
+    fn apply_manifest_tombstone(&mut self, path: &str, mtime: i64, tag: &str) -> Result<bool> {
+        let local = self.local_path(path);
+        if local.is_dir() {
+            // Directories stay driven by their own events; remember the
+            // delete so a stale dir event cannot win later.
+            let newer = self
+                .state
+                .tombstones
+                .get(path)
+                .map(|tomb| version_newer(mtime, tag, tomb.mtime, &tomb.tag))
+                .unwrap_or(true);
+            if newer {
+                self.state.tombstones.insert(
+                    path.to_string(),
+                    Tombstone {
+                        mtime,
+                        tag: tag.to_string(),
+                    },
+                );
+            }
+            return Ok(false);
+        }
+        let data = event::delete_data(tag, path, mtime);
+        self.process_delete_event(&data, tag)?;
+        Ok(true)
+    }
+
+    /// Publish the state manifest after a change (rate limited) and as a
+    /// heartbeat, so a peer that missed events can always catch up.
+    fn maybe_publish_manifest(&mut self, changed: bool) -> Result<()> {
+        // Keep at least one complete manifest alive: with a short relay TTL
+        // the heartbeat has to be shorter too.
+        let heartbeat = ((self.ttl.max(0) as u64) * 2 / 3)
+            .clamp(MANIFEST_MIN_INTERVAL, MANIFEST_MAX_INTERVAL);
+        let elapsed = self
+            .last_manifest_at
+            .map(|at| at.elapsed().as_secs())
+            .unwrap_or(u64::MAX);
+        let due = elapsed >= heartbeat;
+        if !due && !(changed && elapsed >= MANIFEST_MIN_INTERVAL) {
+            return Ok(());
+        }
+        let entries = manifest::local_entries(&self.state, &self.machine.tag);
+        let root = manifest::root(&entries);
+        if !due && root == self.last_manifest_root {
+            return Ok(());
+        }
+        let result = self.publish_manifest(&entries, &root);
+        self.last_manifest_at = Some(Instant::now());
+        if result.is_ok() {
+            self.last_manifest_root = root;
+        }
+        result
+    }
+
+    fn publish_manifest(&mut self, entries: &[manifest::Entry], root: &str) -> Result<()> {
+        let gen = util::now_secs();
+        let pages = manifest::pack(entries, MANIFEST_PAGE_BUDGET);
+        let total = pages.len() as u32;
+        let count = entries.len() as u32;
+        for (index, page) in pages.iter().enumerate() {
+            let data = manifest::page_data(
+                &self.machine.tag,
+                gen,
+                index as u32,
+                total,
+                count,
+                root,
+                page,
+            );
+            let envelope = event::make_envelope(
+                &self.signing,
+                &self.config.owner(),
+                data,
+                manifest::page_labels(&self.machine.tag),
+                vec![],
+                self.ttl,
+            )?;
+            self.rabta.publish(&envelope)?;
+        }
+        info!("published manifest ({} entries, {} page(s))", count, total);
+        Ok(())
+    }
+
     fn process_repair_event(&mut self, data: &Value, _tag: &str) -> Result<()> {
         let path = data
             .get("p")
@@ -1359,6 +1661,11 @@ impl SyncCtx {
         }
         if self.is_ignored_rel(path, false) {
             return Ok(());
+        }
+        if let Some(to) = data.get("to").and_then(|v| v.as_str()) {
+            if to != self.machine.tag {
+                return Ok(());
+            }
         }
         let file_hash = data
             .get("fh")
@@ -1530,6 +1837,22 @@ fn under_prefix(key: &str, prefixes: &[String]) -> bool {
 fn deletes_look_suspicious(missing: usize, tracked: usize) -> bool {
     const MIN_TRACKED: usize = 10;
     tracked > MIN_TRACKED && missing * 2 > tracked
+}
+
+/// Pick the winning claim: newest version, tombstone on an exact tie, then a
+/// stable hash order so two peers never both think they win.
+fn claim_better(a: &Claim, b: &Claim) -> bool {
+    if a.mtime != b.mtime {
+        return a.mtime > b.mtime;
+    }
+    if a.tag != b.tag {
+        return a.tag > b.tag;
+    }
+    match (a.kind, b.kind) {
+        (manifest::Kind::Tombstone, manifest::Kind::File) => true,
+        (manifest::Kind::File, manifest::Kind::Tombstone) => false,
+        _ => a.hash < b.hash,
+    }
 }
 
 /// Name for a diverged local version kept next to the original, in the style
@@ -1864,6 +2187,35 @@ mod tests {
         );
         let plain = conflict_path(Path::new(".bashrc"), tag, 5);
         assert_eq!(plain, Path::new(".bashrc.sync-conflict-01234567-5"));
+    }
+
+    #[test]
+    fn claim_order_prefers_newest_then_tombstone() {
+        let file = Claim {
+            kind: manifest::Kind::File,
+            hash: "aa".to_string(),
+            size: 1,
+            mtime: 10,
+            tag: "a".to_string(),
+            from: "x".to_string(),
+        };
+        let newer = Claim {
+            mtime: 11,
+            ..file.clone()
+        };
+        assert!(claim_better(&newer, &file));
+        assert!(!claim_better(&file, &newer));
+        let tomb = Claim {
+            kind: manifest::Kind::Tombstone,
+            ..file.clone()
+        };
+        assert!(claim_better(&tomb, &file));
+        assert!(!claim_better(&file, &tomb));
+        let other_tag = Claim {
+            tag: "b".to_string(),
+            ..file.clone()
+        };
+        assert!(claim_better(&other_tag, &file));
     }
 
     #[test]

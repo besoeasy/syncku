@@ -1,6 +1,7 @@
 mod config;
 mod crypto;
 mod event;
+mod manifest;
 mod rabta;
 mod state;
 mod sync;
