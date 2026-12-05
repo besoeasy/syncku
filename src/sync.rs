@@ -483,7 +483,11 @@ impl SyncCtx {
             !force && existing.as_ref().map(|e| e.hash == fh_hex).unwrap_or(false);
         let ttl = self.ttl;
 
-        if total > 0 && !content_known {
+        // In on-demand mode the file event is announced first and the chunk
+        // events are only published when a peer asks for them. `force` (repair
+        // or --repair) always uploads.
+        let eager = !self.config.on_demand || force;
+        if total > 0 && !content_known && eager {
             let bar = transfer_bar("uploading", rel, size);
             let result = self.upload_chunks(
                 path, rel, &hashes, &fh_hex, size, mtime, total, ttl, &bar,
@@ -555,44 +559,97 @@ impl SyncCtx {
     ) -> Result<()> {
         let mut file = File::open(path)?;
         let mut buf = vec![0u8; CHUNK_SIZE];
-        for (index, hash) in hashes.iter().enumerate() {
+        for (index, _hash) in hashes.iter().enumerate() {
             let n = read_chunk(&mut file, &mut buf)?;
             if n == 0 {
                 bail!("file shrank during upload");
             }
-            let chunk_hash = hex::encode(hash);
-            let encrypted = crypto::encrypt_chunk(
-                &self.signing.to_bytes(),
-                &buf[..n],
-                chunk_hash.as_bytes(),
-            )?;
-            let ciphertext = BASE64.encode(&encrypted.ciphertext);
-            let data = event::chunk_data(
-                &self.machine.tag,
-                rel,
-                fh_hex,
-                size,
-                mtime,
-                index as u32,
-                total,
-                &chunk_hash,
-                n as u32,
-                &encrypted.salt,
-                &encrypted.nonce,
-                &ciphertext,
-            );
-            let labels = event::chunk_labels(&self.machine.tag, &chunk_hash, fh_hex);
-            let envelope = event::make_envelope(
-                &self.signing,
-                &self.config.owner(),
-                data,
-                labels,
-                vec![],
-                ttl,
-            )?;
-            self.rabta.publish(&envelope)?;
+            self.publish_chunk(rel, fh_hex, size, mtime, index as u32, total, &buf[..n], ttl)?;
             bar.inc(n as u64);
         }
+        Ok(())
+    }
+
+    /// Encrypt one chunk and publish it as a chunk event. Used by eager upload
+    /// and by on-demand serving, so both produce identical events.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_chunk(
+        &mut self,
+        rel: &str,
+        fh_hex: &str,
+        size: u64,
+        mtime: i64,
+        index: u32,
+        total: u32,
+        plaintext: &[u8],
+        ttl: i64,
+    ) -> Result<()> {
+        let chunk_hash = hex::encode(crypto::sha256(plaintext));
+        let encrypted = crypto::encrypt_chunk(
+            &self.signing.to_bytes(),
+            plaintext,
+            chunk_hash.as_bytes(),
+        )?;
+        let ciphertext = BASE64.encode(&encrypted.ciphertext);
+        let data = event::chunk_data(
+            &self.machine.tag,
+            rel,
+            fh_hex,
+            size,
+            mtime,
+            index,
+            total,
+            &chunk_hash,
+            plaintext.len() as u32,
+            &encrypted.salt,
+            &encrypted.nonce,
+            &ciphertext,
+        );
+        let labels = event::chunk_labels(&self.machine.tag, &chunk_hash, fh_hex);
+        let envelope = event::make_envelope(
+            &self.signing,
+            &self.config.owner(),
+            data,
+            labels,
+            vec![],
+            ttl,
+        )?;
+        self.rabta.publish(&envelope)
+    }
+
+    /// Serve a peer's request: publish only the chunks it is missing.
+    fn serve_chunks(
+        &mut self,
+        rel: &str,
+        path: &Path,
+        fh_hex: &str,
+        size: u64,
+        mtime: i64,
+        requested: &[u32],
+    ) -> Result<()> {
+        let total = if size == 0 {
+            0
+        } else {
+            size.div_ceil(CHUNK_SIZE as u64) as u32
+        };
+        let wanted = wanted_chunks(requested, total);
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let ttl = self.ttl;
+        let mut file = File::open(path)?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut served = 0u32;
+        for index in wanted {
+            file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+            let n = read_chunk(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            self.publish_chunk(rel, fh_hex, size, mtime, index, total, &buf[..n], ttl)?;
+            served += 1;
+        }
+        info!("served {} chunk(s) of {} for peer", served, rel);
         Ok(())
     }
 
@@ -1211,13 +1268,21 @@ impl SyncCtx {
         if !local_path.is_file() {
             return Ok(());
         }
+        let requested: Vec<u32> = data
+            .get("miss")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let meta = fs::metadata(&local_path)?;
         let size = meta.len();
         let mtime = mtime_of(&meta);
-        let mtime_ns = mtime_ns_of(&meta);
-        info!("repairing {} for peer", path);
-        self.publish_file(&local_path, path, size, mtime, mtime_ns, true)?;
-        Ok(())
+        info!("peer requested {} chunk(s) of {}", requested.len(), path);
+        self.serve_chunks(path, &local_path, file_hash, size, mtime, &requested)
     }
 
     fn process_dir_event(&mut self, data: &Value, tag: &str) -> Result<()> {
@@ -1396,6 +1461,23 @@ fn chunk_len(size: u64, index: u32) -> u64 {
     size.saturating_sub(start).min(CHUNK_SIZE as u64)
 }
 
+/// Which chunks to serve for a request: the requested ones (filtered to the
+/// file and de-duplicated), or every chunk when the request names none.
+fn wanted_chunks(requested: &[u32], total: u32) -> Vec<u32> {
+    let mut wanted: Vec<u32> = if requested.is_empty() {
+        (0..total).collect()
+    } else {
+        requested
+            .iter()
+            .copied()
+            .filter(|index| *index < total)
+            .collect()
+    };
+    wanted.sort_unstable();
+    wanted.dedup();
+    wanted
+}
+
 fn verify_file_hash(path: &Path, expected: &str, total: u32) -> Result<()> {
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -1425,6 +1507,7 @@ pub fn print_status(folder: &Path) -> Result<()> {
     println!("relay:        {}", config.relay_base());
     println!("owner:        {}", config.owner());
     println!("machine tag:  {}", machine.tag);
+    println!("on demand:    {}", config.on_demand);
     println!("last event:   {}", state.last_created_at);
     println!("files known:  {}", state.files.len());
     println!("dirs known:   {}", state.dirs.len());
@@ -1449,5 +1532,12 @@ mod tests {
         assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 0), CHUNK_SIZE as u64);
         assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 1), 5);
         assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 2), 0);
+    }
+
+    #[test]
+    fn wanted_chunks_filters_and_dedups() {
+        assert_eq!(wanted_chunks(&[], 3), vec![0, 1, 2]);
+        assert_eq!(wanted_chunks(&[2, 0, 2, 9], 3), vec![0, 2]);
+        assert_eq!(wanted_chunks(&[0], 0), Vec::<u32>::new());
     }
 }

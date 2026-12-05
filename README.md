@@ -107,6 +107,8 @@ syncku [FOLDER] [OPTIONS]
       --repair           re-publish every file once and exit
       --new-tag          generate a new machine tag, then exit
       --relay URL        relay base URL (default https://rabta.space)
+      --on-demand        announce metadata only and upload content when asked
+      --eager            upload file content immediately instead of on demand
       --force            overwrite an existing syncku.json with --init
   -v, --verbose          debug logs (-vv for trace)
   -q, --quiet            only warnings and errors
@@ -125,7 +127,8 @@ automatically and prints a reminder to copy it to the other machines.
   "privatekey": "<64 hex chars>",
   "publickey": "<64 hex chars>",
   "relay": "https://rabta.space",
-  "idle_timeout_secs": 3600
+  "idle_timeout_secs": 3600,
+  "on_demand": true
 }
 ```
 
@@ -135,6 +138,7 @@ automatically and prints a reminder to copy it to the other machines.
 | `publickey` | Ed25519 public key; the Rabta `owner` is `ed25519:<publickey>`. |
 | `relay` | Rabta base URL. |
 | `idle_timeout_secs` | Inactivity before exit; `0` or `--forever` disables it. |
+| `on_demand` | Announce metadata first and upload content only when a peer asks (default `true`). Set `false` (or use `--eager`) to upload immediately. |
 
 Keep `syncku.json` private. Anyone with it can read and write the folder.
 
@@ -174,6 +178,26 @@ limit, at 1 battery unit instead of 100 for a blob.
 A separate file event announces the finished file and its chunk count. File
 events, delete events, directory events, and repair requests all carry the
 `meta` label, so pulling metadata does not download chunk payloads.
+
+### On-demand transfer
+
+By default only metadata leaves a machine until another machine asks for the
+content:
+
+1. A machine that sees a changed file publishes the **file event** (path, file
+   hash, size, mtime, chunk count) and nothing else.
+2. A machine that pulls the file event but cannot find the chunks publishes a
+   **repair request** naming the missing chunk indices. While the download is
+   pending it re-announces the request every 10 minutes.
+3. Any machine that has the file and sees the request checks that its copy
+   still matches the requested file hash, then publishes **only the requested
+   chunks**.
+4. The requester pages the chunk events for that file hash, fills the partial
+   file, verifies the whole-file hash, and renames it into place.
+
+No machine-to-machine connection is needed: announcements, requests and
+chunks all travel as signed events through the relay. `--eager` (or
+`"on_demand": false`) restores immediate upload.
 
 ### Conflict resolution
 

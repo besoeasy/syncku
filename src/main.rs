@@ -57,6 +57,14 @@ struct Cli {
     #[arg(long)]
     relay: Option<String>,
 
+    /// Announce metadata only; upload file content when a peer asks for it
+    #[arg(long, conflicts_with = "eager")]
+    on_demand: bool,
+
+    /// Upload file content immediately instead of waiting for a peer request
+    #[arg(long)]
+    eager: bool,
+
     /// Overwrite an existing syncku.json when used with --init
     #[arg(long)]
     force: bool,
@@ -153,6 +161,12 @@ fn main() -> Result<()> {
     if let Some(relay) = &cli.relay {
         config.relay = relay.clone();
         config.validate()?;
+    }
+    if cli.eager {
+        config.on_demand = false;
+    }
+    if cli.on_demand {
+        config.on_demand = true;
     }
     let machine = Machine::load_or_create(&folder)?;
     let idle_secs = cli.idle_timeout.unwrap_or(config.idle_timeout_secs);

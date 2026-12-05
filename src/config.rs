@@ -16,6 +16,10 @@ fn default_idle() -> u64 {
     DEFAULT_IDLE_SECS
 }
 
+fn default_on_demand() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
     pub version: u32,
@@ -24,6 +28,10 @@ pub struct Config {
     pub relay: String,
     #[serde(default = "default_idle")]
     pub idle_timeout_secs: u64,
+    /// Announce file metadata first and upload chunk content only when a peer
+    /// asks for it. Set to false to upload content immediately.
+    #[serde(default = "default_on_demand")]
+    pub on_demand: bool,
 }
 
 impl Config {
@@ -57,6 +65,7 @@ impl Config {
             publickey: hex::encode(signing.verifying_key().to_bytes()),
             relay: relay.unwrap_or_else(|| DEFAULT_RELAY.to_string()),
             idle_timeout_secs: DEFAULT_IDLE_SECS,
+            on_demand: default_on_demand(),
         };
         config.validate()?;
         config.save(folder)?;
