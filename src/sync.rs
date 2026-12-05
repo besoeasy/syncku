@@ -3,6 +3,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fs2::FileExt;
+use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -26,6 +27,8 @@ const CHUNK_PAGE: u32 = 10;
 const MAX_PAGES: u32 = 100_000;
 // Ask online peers to re-publish missing chunks at most this often.
 const REPAIR_INTERVAL: i64 = 600;
+const TRANSFER_TEMPLATE: &str =
+    "{spinner:.green} {msg} [{bar:28.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})";
 
 pub struct SyncCtx {
     pub folder: PathBuf,
@@ -132,7 +135,9 @@ impl SyncCtx {
             self.machine.tag,
             self.config.relay_base()
         );
+        let mut idle_cycles = 0u32;
         loop {
+            let started = Instant::now();
             let mut activity = false;
             match self.scan_and_publish() {
                 Ok(changed) => activity |= changed,
@@ -143,11 +148,21 @@ impl SyncCtx {
                 Err(e) => warn!("pull failed: {:#}", e),
             }
             if activity {
+                idle_cycles = 0;
                 self.last_activity = Instant::now();
+            } else {
+                idle_cycles += 1;
+                if idle_cycles % 60 == 0 {
+                    info!(
+                        "idle for {}s, waiting for changes",
+                        self.last_activity.elapsed().as_secs()
+                    );
+                }
             }
             if let Err(e) = self.state.save(&self.folder) {
                 warn!("state save failed: {:#}", e);
             }
+            debug!("cycle finished in {:.2}s", started.elapsed().as_secs_f64());
             if self.once {
                 break;
             }
@@ -174,6 +189,7 @@ impl SyncCtx {
 
     fn scan_and_publish(&mut self) -> Result<bool> {
         self.ignore = util::IgnoreRules::load(&self.folder)?;
+        debug!("scanning {}", self.folder.display());
         let mut published = false;
         let mut seen_files: HashSet<String> = HashSet::new();
         let mut seen_dirs: HashSet<String> = HashSet::new();
@@ -314,6 +330,11 @@ impl SyncCtx {
             }
         }
 
+        debug!(
+            "scan: {} files, {} dirs seen",
+            seen_files.len(),
+            seen_dirs.len()
+        );
         Ok(published)
     }
 
@@ -463,46 +484,12 @@ impl SyncCtx {
         let ttl = self.ttl;
 
         if total > 0 && !content_known {
-            let mut file = File::open(path)?;
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            for (index, hash) in hashes.iter().enumerate() {
-                let n = read_chunk(&mut file, &mut buf)?;
-                if n == 0 {
-                    bail!("file shrank during upload");
-                }
-                let chunk_hash = hex::encode(hash);
-                let encrypted = crypto::encrypt_chunk(
-                    &self.signing.to_bytes(),
-                    &buf[..n],
-                    chunk_hash.as_bytes(),
-                )?;
-                let ciphertext = BASE64.encode(&encrypted.ciphertext);
-                let data = event::chunk_data(
-                    &self.machine.tag,
-                    rel,
-                    &fh_hex,
-                    size,
-                    mtime,
-                    index as u32,
-                    total,
-                    &chunk_hash,
-                    n as u32,
-                    &encrypted.salt,
-                    &encrypted.nonce,
-                    &ciphertext,
-                );
-                let labels =
-                    event::chunk_labels(&self.machine.tag, &chunk_hash, &fh_hex);
-                let envelope = event::make_envelope(
-                    &self.signing,
-                    &self.config.owner(),
-                    data,
-                    labels,
-                    vec![],
-                    ttl,
-                )?;
-                self.rabta.publish(&envelope)?;
-            }
+            let bar = transfer_bar("uploading", rel, size);
+            let result = self.upload_chunks(
+                path, rel, &hashes, &fh_hex, size, mtime, total, ttl, &bar,
+            );
+            bar.finish_and_clear();
+            result?;
         }
 
         let after = fs::metadata(path)?;
@@ -551,6 +538,62 @@ impl SyncCtx {
         }
         info!("published {} ({} bytes, {} chunks)", rel, size, total);
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_chunks(
+        &mut self,
+        path: &Path,
+        rel: &str,
+        hashes: &[[u8; 32]],
+        fh_hex: &str,
+        size: u64,
+        mtime: i64,
+        total: u32,
+        ttl: i64,
+        bar: &ProgressBar,
+    ) -> Result<()> {
+        let mut file = File::open(path)?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        for (index, hash) in hashes.iter().enumerate() {
+            let n = read_chunk(&mut file, &mut buf)?;
+            if n == 0 {
+                bail!("file shrank during upload");
+            }
+            let chunk_hash = hex::encode(hash);
+            let encrypted = crypto::encrypt_chunk(
+                &self.signing.to_bytes(),
+                &buf[..n],
+                chunk_hash.as_bytes(),
+            )?;
+            let ciphertext = BASE64.encode(&encrypted.ciphertext);
+            let data = event::chunk_data(
+                &self.machine.tag,
+                rel,
+                fh_hex,
+                size,
+                mtime,
+                index as u32,
+                total,
+                &chunk_hash,
+                n as u32,
+                &encrypted.salt,
+                &encrypted.nonce,
+                &ciphertext,
+            );
+            let labels = event::chunk_labels(&self.machine.tag, &chunk_hash, fh_hex);
+            let envelope = event::make_envelope(
+                &self.signing,
+                &self.config.owner(),
+                data,
+                labels,
+                vec![],
+                ttl,
+            )?;
+            self.rabta.publish(&envelope)?;
+            bar.inc(n as u64);
+        }
+        Ok(())
     }
 
     fn pull(&mut self) -> Result<bool> {
@@ -631,6 +674,7 @@ impl SyncCtx {
             }
         }
 
+        debug!("pull: {} page(s) of events", pages);
         self.state.last_created_at = max_created;
         let retried = self.retry_pending()?;
         let dirs = self.retry_pending_dirs();
@@ -889,6 +933,8 @@ impl SyncCtx {
                 }
             }
         }
+        let bar = transfer_bar("downloading", path, size);
+        bar.set_position(have.iter().map(|&index| chunk_len(size, index)).sum());
 
         let label = format!("file:{}", file_hash);
         let mut cursor: Option<String> = None;
@@ -978,6 +1024,11 @@ impl SyncCtx {
                 partial.write_all(&plaintext)?;
                 received[index as usize] = true;
                 received_count += 1;
+                bar.set_position(bar.position() + plaintext.len() as u64);
+            }
+
+            if received_count == total {
+                break;
             }
 
             match next {
@@ -994,6 +1045,11 @@ impl SyncCtx {
         partial.flush()?;
         partial.sync_all()?;
         drop(partial);
+        bar.finish_and_clear();
+        debug!(
+            "{}: {} of {} chunks from relay across {} page(s)",
+            path, received_count, total, pages
+        );
 
         if received_count < total {
             let missing: Vec<u32> = received
@@ -1325,6 +1381,21 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
+fn transfer_bar(action: &str, path: &str, size: u64) -> ProgressBar {
+    let bar = ProgressBar::new(size);
+    if let Ok(style) = ProgressStyle::with_template(TRANSFER_TEMPLATE) {
+        bar.set_style(style.progress_chars("=>-"));
+    }
+    bar.set_message(format!("{action} {path}"));
+    bar.enable_steady_tick(Duration::from_millis(100));
+    bar
+}
+
+fn chunk_len(size: u64, index: u32) -> u64 {
+    let start = index as u64 * CHUNK_SIZE as u64;
+    size.saturating_sub(start).min(CHUNK_SIZE as u64)
+}
+
 fn verify_file_hash(path: &Path, expected: &str, total: u32) -> Result<()> {
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -1361,4 +1432,22 @@ pub fn print_status(folder: &Path) -> Result<()> {
     println!("pending:      {}", state.pending.len());
     println!("pending dirs: {}", state.pending_dir_deletes.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_template_is_valid() {
+        assert!(ProgressStyle::with_template(TRANSFER_TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn chunk_len_covers_partial_last_chunk() {
+        assert_eq!(chunk_len(100, 0), 100);
+        assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 0), CHUNK_SIZE as u64);
+        assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 1), 5);
+        assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 2), 0);
+    }
 }
