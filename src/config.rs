@@ -20,6 +20,10 @@ fn default_on_demand() -> bool {
     true
 }
 
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
     pub version: u32,
@@ -32,6 +36,9 @@ pub struct Config {
     /// asks for it. Set to false to upload content immediately.
     #[serde(default = "default_on_demand")]
     pub on_demand: bool,
+    /// Log verbosity: error, warn, info, debug or trace.
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
 }
 
 impl Config {
@@ -66,6 +73,7 @@ impl Config {
             relay: relay.unwrap_or_else(|| DEFAULT_RELAY.to_string()),
             idle_timeout_secs: DEFAULT_IDLE_SECS,
             on_demand: default_on_demand(),
+            log_level: default_log_level(),
         };
         config.validate()?;
         config.save(folder)?;

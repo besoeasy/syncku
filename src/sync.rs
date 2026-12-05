@@ -1508,6 +1508,7 @@ pub fn print_status(folder: &Path) -> Result<()> {
     println!("owner:        {}", config.owner());
     println!("machine tag:  {}", machine.tag);
     println!("on demand:    {}", config.on_demand);
+    println!("log level:    {}", config.log_level);
     println!("last event:   {}", state.last_created_at);
     println!("files known:  {}", state.files.len());
     println!("dirs known:   {}", state.dirs.len());

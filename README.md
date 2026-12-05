@@ -86,8 +86,8 @@ On the first machine:
 
 ```bash
 mkdir ~/notes
-syncku --init ~/notes          # creates ~/notes/syncku.json
-syncku ~/notes                 # sync until 1 hour of inactivity
+syncku init ~/notes           # creates ~/notes/syncku.json
+syncku ~/notes                # sync until 1 hour of inactivity
 ```
 
 Copy `~/notes/syncku.json` to the same folder on every other machine (it is the
@@ -100,10 +100,11 @@ syncku ~/notes
 Each machine creates its own `.syncku/machine.json` tag on first run. The tag is
 never copied between machines.
 
-To keep a machine online permanently:
+To keep a machine online permanently, set `"idle_timeout_secs": 0` in
+`syncku.json`, then run:
 
 ```bash
-syncku -forever ~/notes        # or --forever
+syncku ~/notes
 ```
 
 Run as many instances as you like, one per folder. A lock file prevents two
@@ -112,23 +113,22 @@ instances from syncing the same folder at once.
 ## CLI
 
 ```
-syncku [FOLDER] [OPTIONS]
+syncku [FOLDER] [COMMAND] [OPTIONS]
 
-  FOLDER                 folder to sync (default: current directory)
-  -f, --forever          never exit because of inactivity
-      --once             run one scan/pull cycle, then exit
-      --idle-timeout N   exit after N seconds without activity (0 = forever)
-      --init             create syncku.json and a machine tag, then exit
-      --status           show identity and state, then exit
-      --repair           re-publish every file once and exit
-      --new-tag          generate a new machine tag, then exit
-      --relay URL        relay base URL (default https://rabta.space)
-      --on-demand        announce metadata only and upload content when asked
-      --eager            upload file content immediately instead of on demand
-      --force            overwrite an existing syncku.json with --init
-  -v, --verbose          debug logs (-vv for trace)
-  -q, --quiet            only warnings and errors
+Commands
+  sync       sync a folder (the default when no command is given)
+  init       create syncku.json and a machine tag, then exit
+  status     show config, identity and state, then exit
+  repair     re-publish every file once and exit
+  new-tag    generate a new machine tag, then exit
+
+Options
+  FOLDER            folder to work on (default: current directory)
+  -v, --verbose     debug logs (-vv for trace)
+  -q, --quiet       only warnings and errors
 ```
+
+Everything else is configured in `syncku.json`.
 
 If `syncku.json` is missing, `syncku <folder>` creates a new identity
 automatically and prints a reminder to copy it to the other machines.
@@ -144,7 +144,8 @@ automatically and prints a reminder to copy it to the other machines.
   "publickey": "<64 hex chars>",
   "relay": "https://rabta.space",
   "idle_timeout_secs": 3600,
-  "on_demand": true
+  "on_demand": true,
+  "log_level": "info"
 }
 ```
 
@@ -153,8 +154,9 @@ automatically and prints a reminder to copy it to the other machines.
 | `privatekey` | Ed25519 seed. Also the source of the chunk-encryption key. |
 | `publickey` | Ed25519 public key; the Rabta `owner` is `ed25519:<publickey>`. |
 | `relay` | Rabta base URL. |
-| `idle_timeout_secs` | Inactivity before exit; `0` or `--forever` disables it. |
-| `on_demand` | Announce metadata first and upload content only when a peer asks (default `true`). Set `false` (or use `--eager`) to upload immediately. |
+| `idle_timeout_secs` | Inactivity before exit; `0` runs forever. |
+| `on_demand` | Announce metadata first and upload content only when a peer asks (default `true`). Set `false` to upload immediately. |
+| `log_level` | `error`, `warn`, `info` (default), `debug` or `trace`; `-v`/`-q` override it. |
 
 Keep `syncku.json` private. Anyone with it can read and write the folder.
 
@@ -212,8 +214,8 @@ content:
    file, verifies the whole-file hash, and renames it into place.
 
 No machine-to-machine connection is needed: announcements, requests and
-chunks all travel as signed events through the relay. `--eager` (or
-`"on_demand": false`) restores immediate upload.
+chunks all travel as signed events through the relay. Set
+`"on_demand": false` to restore immediate upload.
 
 ### Conflict resolution
 
@@ -252,7 +254,7 @@ mode, the TTL drops to **5 minutes** to spend less. This is the 5-minute to
 1-hour range.
 
 The process exits after 1 hour without a scan change, pull, or successful
-repair. Use `--forever` (or `idle_timeout_secs: 0`) to run continuously.
+repair. Set `"idle_timeout_secs": 0` to run continuously.
 
 ### What is not synced
 
@@ -300,13 +302,16 @@ Description=syncku for %i
 After=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/syncku --forever %i
+ExecStart=/usr/local/bin/syncku %i
 Restart=always
 RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+Set `"idle_timeout_secs": 0` in that folder's `syncku.json` so the service
+keeps running between changes.
 
 ```bash
 sudo systemctl enable --now syncku@/home/me/notes.service
