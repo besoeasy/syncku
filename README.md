@@ -398,6 +398,10 @@ cargo build --release
 
 The binary is at `target/release/syncku`.
 
+Release notes live in `CHANGELOG.md` and the release checklist in
+`RELEASING.md`. Release bodies on GitHub are generated from the changelog by
+cargo-dist.
+
 ## Contributing
 
 Issues and pull requests are welcome at
