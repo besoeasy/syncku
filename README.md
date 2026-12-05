@@ -12,7 +12,8 @@ central storage of your files.
 [![Release](https://img.shields.io/github/v/release/besoeasy/syncku?include_prereleases)](https://github.com/besoeasy/syncku/releases)
 [![Platform](https://img.shields.io/badge/platform-linux-informational)]()
 
-![syncku demo: create an identity, sync a folder, join from a second machine](docs/demo.gif)
+<img width="1200" height="620" alt="demo" src="https://github.com/user-attachments/assets/655d886e-e730-4bd8-b2ab-5e7f636ae620" />
+
 
 ## Why syncku?
 
