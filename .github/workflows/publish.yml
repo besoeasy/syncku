@@ -65,20 +65,24 @@ jobs:
             echo
             echo "## Binaries"
             echo
-            echo "Static Linux binaries (musl) for \`amd64\` and \`arm64\` are attached."
+            echo "| OS | Arch | Asset |"
+            echo "| --- | --- | --- |"
+            echo '| Linux (static, musl) | amd64 | `syncku-linux-amd64` |'
+            echo '| Linux (static, musl) | arm64 | `syncku-linux-arm64` |'
+            echo '| macOS | amd64 | `syncku-macos-amd64` |'
+            echo '| macOS | arm64 | `syncku-macos-arm64` |'
+            echo '| Windows | amd64 | `syncku-windows-amd64.exe` |'
             echo
-            echo "Quick install:"
+            echo "Quick install on Linux or macOS (pick the asset for your platform):"
+            echo
             echo '```bash'
-            echo "# amd64"
             echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/syncku-linux-amd64 -o syncku"
-            echo "chmod +x syncku"
-            echo
-            echo "# arm64"
-            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/syncku-linux-arm64 -o syncku"
             echo "chmod +x syncku"
             echo '```'
             echo
-            echo "Verify with \`sha256sum -c SHA256SUMS\`."
+            echo "On Windows, download \`syncku-windows-amd64.exe\` from the assets."
+            echo
+            echo "Verify with \`sha256sum -c SHA256SUMS\` (\`shasum -a 256 -c SHA256SUMS\` on macOS)."
           } > NOTES.md
 
       - uses: actions/upload-artifact@v4
@@ -88,51 +92,79 @@ jobs:
           if-no-files-found: error
 
   binaries:
-    name: linux-${{ matrix.arch }}
+    name: ${{ matrix.name }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            arch: amd64
+          - name: linux-amd64
+            runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            arch: arm64
+            asset: syncku-linux-amd64
+            exe: ""
+            musl: true
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            asset: syncku-linux-arm64
+            exe: ""
+            musl: true
+          - name: macos-amd64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: syncku-macos-amd64
+            exe: ""
+            musl: false
+          - name: macos-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            asset: syncku-macos-arm64
+            exe: ""
+            musl: false
+          - name: windows-amd64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: syncku-windows-amd64.exe
+            exe: ".exe"
+            musl: false
     env:
-      TARGET: ${{ matrix.target }}
-      ARCH: ${{ matrix.arch }}
-      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-      CC: musl-gcc
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
       - name: Install musl toolchain
+        if: matrix.musl
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools
 
-      - name: Add Rust target
-        run: rustup target add "$TARGET"
+      - name: Build static binary (musl)
+        if: matrix.musl
+        env:
+          CC: musl-gcc
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build binary
-        run: cargo build --release --locked --target "$TARGET"
+        if: ${{ !matrix.musl }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Stage binary
+        shell: bash
         run: |
           set -euo pipefail
-          BIN="syncku-linux-${ARCH}"
-          cp "target/${TARGET}/release/syncku" "$BIN"
-          chmod +x "$BIN"
+          cp "target/${{ matrix.target }}/release/syncku${{ matrix.exe }}" "${{ matrix.asset }}"
+          chmod +x "${{ matrix.asset }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-${{ matrix.arch }}
-          path: syncku-linux-${{ matrix.arch }}
+          name: release-${{ matrix.name }}
+          path: ${{ matrix.asset }}
           if-no-files-found: error
 
   release:
@@ -150,7 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum syncku-linux-amd64 syncku-linux-arm64 > SHA256SUMS
+          sha256sum syncku-* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub release
@@ -164,4 +196,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "$TAG" \
             --notes-file dist/NOTES.md \
-            dist/syncku-linux-amd64 dist/syncku-linux-arm64 dist/SHA256SUMS
+            dist/syncku-* dist/SHA256SUMS
