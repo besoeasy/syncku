@@ -1,9 +1,20 @@
 # syncku
 
-An uncensorable, low-RAM alternative to Syncthing. Point it at a folder and every
-machine that shares that folder's `syncku.json` keeps a mirror of the folder,
-using the [Rabta](https://rabta.space) relay network as transport. No ports, no
-discovery servers, no accounts, and no central storage of your files.
+**An uncensorable, low-RAM alternative to Syncthing.**
+
+Point it at a folder and every machine that shares that folder's `syncku.json`
+keeps a mirror of the folder, using the [Rabta](https://rabta.space) relay
+network as transport. No ports, no discovery servers, no accounts, and no
+central storage of your files.
+
+[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![License](https://img.shields.io/github/license/besoeasy/syncku)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/besoeasy/syncku?include_prereleases)](https://github.com/besoeasy/syncku/releases)
+[![Platform](https://img.shields.io/badge/platform-linux-informational)]()
+
+![syncku demo: create an identity, sync a folder, join from a second machine](docs/demo.gif)
+
+## Why syncku?
 
 - **Low RAM** – streaming chunking, small event pages, one file at a time.
 - **End-to-end encrypted** – every chunk is AES-256-GCM encrypted before it
@@ -15,14 +26,43 @@ discovery servers, no accounts, and no central storage of your files.
 - **Multi-machine** – all machines share one keypair per folder and identify
   themselves with random per-machine tags.
 
-## Build
+At a glance:
+
+| Property | Value |
+| --- | --- |
+| Sync unit | one folder |
+| Identity | one Ed25519 keypair per folder (`syncku.json`) |
+| Transport | HTTP(S) to any Rabta relay |
+| Discovery | none needed |
+| Open ports | none |
+| Encryption | AES-256-GCM, 64 KB chunks |
+| Accounts | none |
+
+## Install
+
+Prebuilt static Linux binaries (`amd64`, `arm64`) are attached to each
+[release](https://github.com/besoeasy/syncku/releases):
+
+```bash
+# amd64
+curl -fsSL https://github.com/besoeasy/syncku/releases/latest/download/syncku-linux-amd64 -o syncku
+chmod +x syncku
+sudo install syncku /usr/local/bin/
+
+# arm64
+curl -fsSL https://github.com/besoeasy/syncku/releases/latest/download/syncku-linux-arm64 -o syncku
+chmod +x syncku
+sudo install syncku /usr/local/bin/
+```
+
+Or build from source (Rust 1.75+):
 
 ```bash
 cargo build --release
 # binary at target/release/syncku
 ```
 
-Rust 1.75+ is required. The binary is self-contained.
+The binary is self-contained.
 
 ## Quick start
 
@@ -68,6 +108,8 @@ syncku [FOLDER] [OPTIONS]
       --new-tag          generate a new machine tag, then exit
       --relay URL        relay base URL (default https://rabta.space)
       --force            overwrite an existing syncku.json with --init
+  -v, --verbose          debug logs (-vv for trace)
+  -q, --quiet            only warnings and errors
 ```
 
 If `syncku.json` is missing, `syncku <folder>` creates a new identity
@@ -97,6 +139,15 @@ automatically and prints a reminder to copy it to the other machines.
 Keep `syncku.json` private. Anyone with it can read and write the folder.
 
 ## How it works
+
+```
+ machine A                Rabta relay                machine B
+┌──────────┐   publish   ┌────────────┐   pull    ┌──────────┐
+│  folder  │ ──────────> │   events   │ ────────> │  folder  │
+│  + key   │ <────────── │ (encrypted │ <──────── │  + key   │
+└──────────┘   repair    │  chunks)   │  repair   └──────────┘
+                         └────────────┘
+```
 
 ### Identity and machines
 
@@ -241,6 +292,22 @@ sudo systemctl enable --now syncku@/home/me/notes.service
 | Files never arrive | Ensure at least one peer with the data is online and clocks are close. |
 | `relay battery mode is ...` | The relay is under pressure; events use the 5-minute TTL. |
 | New machine joins much later | Keep an existing machine running so it can answer repair requests. |
+
+## Development
+
+The demo GIF at the top of this README is generated from a scripted terminal
+session with [VHS](https://github.com/charmbracelet/vhs):
+
+```bash
+vhs demo/demo.tape     # writes docs/demo.gif
+```
+
+It needs `vhs`, `ttyd`, `ffmpeg` and `syncku` on `PATH`.
+
+## Contributing
+
+Issues and pull requests are welcome at
+[github.com/besoeasy/syncku](https://github.com/besoeasy/syncku).
 
 ## License
 
