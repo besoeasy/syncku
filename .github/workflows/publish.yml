@@ -1,0 +1,167 @@
+name: publish
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::could not read version from Cargo.toml"
+            exit 1
+          fi
+          TAG="$VERSION"
+          if ! printf '%s' "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::version '$TAG' in Cargo.toml must look like X.Y.Z"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::tag '$TAG' already exists; bump the version in Cargo.toml"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG from $GITHUB_SHA"
+
+      - name: Build release notes from recent commits
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          PREV="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          {
+            echo "## Changes"
+            echo
+            if [ -n "$PREV" ]; then
+              echo "Commits since \`$PREV\`:"
+              echo
+              git log "$PREV..HEAD" --no-merges \
+                --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H))"
+            else
+              echo "Recent commits:"
+              echo
+              git log -20 --no-merges \
+                --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H))"
+            fi
+            echo
+            echo
+            echo "## Binaries"
+            echo
+            echo "Static Linux binaries (musl) for \`amd64\` and \`arm64\` are attached."
+            echo
+            echo "Quick install:"
+            echo '```bash'
+            echo "# amd64"
+            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/syncku-linux-amd64 -o syncku"
+            echo "chmod +x syncku"
+            echo
+            echo "# arm64"
+            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/syncku-linux-arm64 -o syncku"
+            echo "chmod +x syncku"
+            echo '```'
+            echo
+            echo "Verify with \`sha256sum -c SHA256SUMS\`."
+          } > NOTES.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: NOTES.md
+          if-no-files-found: error
+
+  binaries:
+    name: linux-${{ matrix.arch }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      CC: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+
+      - name: Add Rust target
+        run: rustup target add "$TARGET"
+
+      - name: Build binary
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Stage binary
+        run: |
+          set -euo pipefail
+          BIN="syncku-linux-${ARCH}"
+          cp "target/${TARGET}/release/syncku" "$BIN"
+          chmod +x "$BIN"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: syncku-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: [prepare, binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum syncku-linux-amd64 syncku-linux-arm64 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file dist/NOTES.md \
+            dist/syncku-linux-amd64 dist/syncku-linux-arm64 dist/SHA256SUMS
