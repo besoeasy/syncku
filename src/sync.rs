@@ -17,7 +17,7 @@ use crate::config::{Config, Machine};
 use crate::crypto;
 use crate::event;
 use crate::rabta::Rabta;
-use crate::state::{FileState, PendingFile, State, Tombstone};
+use crate::state::{FileState, PendingDelete, PendingFile, State, Tombstone};
 use crate::trash;
 use crate::util::{self, CHUNK_SIZE};
 
@@ -532,6 +532,7 @@ impl SyncCtx {
             },
         );
         self.state.tombstones.remove(rel);
+        self.state.pending_file_deletes.remove(rel);
         if let Some(pending) = self.state.pending.remove(rel) {
             let partial =
                 State::partial_dir(&self.folder).join(format!("{}.part", pending.hash));
@@ -706,7 +707,8 @@ impl SyncCtx {
         self.state.last_created_at = max_created;
         let retried = self.retry_pending()?;
         let dirs = self.retry_pending_dirs();
-        Ok(max_created > previous_last || retried || dirs)
+        let deletes = self.retry_pending_deletes()?;
+        Ok(max_created > previous_last || retried || dirs || deletes)
     }
 
     fn retry_pending(&mut self) -> Result<bool> {
@@ -905,6 +907,7 @@ impl SyncCtx {
             );
             self.state.tombstones.remove(path);
             self.state.pending.remove(path);
+            self.state.pending_file_deletes.remove(path);
             return Ok(());
         }
 
@@ -947,6 +950,8 @@ impl SyncCtx {
         let partial_path =
             State::partial_dir(&self.folder).join(format!("{}.part", file_hash));
         util::ensure_parent(&partial_path)?;
+        // `have` only describes the partial if it is still on disk.
+        let resuming = partial_path.exists();
         let mut partial = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -957,16 +962,20 @@ impl SyncCtx {
 
         let mut received = vec![false; total as usize];
         let mut received_count = 0u32;
-        for &index in have {
-            if let Some(slot) = received.get_mut(index as usize) {
-                if !*slot {
-                    *slot = true;
-                    received_count += 1;
+        if resuming {
+            for &index in have {
+                if let Some(slot) = received.get_mut(index as usize) {
+                    if !*slot {
+                        *slot = true;
+                        received_count += 1;
+                    }
                 }
             }
         }
         let bar = transfer_bar("downloading", path, size);
-        bar.set_position(have.iter().map(|&index| chunk_len(size, index)).sum());
+        if resuming {
+            bar.set_position(have.iter().map(|&index| chunk_len(size, index)).sum());
+        }
 
         let label = format!("file:{}", file_hash);
         let mut cursor: Option<String> = None;
@@ -1133,7 +1142,11 @@ impl SyncCtx {
 
         if let Err(e) = verify_file_hash(&partial_path, file_hash, total) {
             let _ = fs::remove_file(&partial_path);
-            self.state.pending.remove(path);
+            if let Some(entry) = self.state.pending.get_mut(path) {
+                // The partial is gone: never trust the old chunk list again.
+                entry.have.clear();
+                entry.last_repair_at = 0;
+            }
             return Err(e);
         }
 
@@ -1161,6 +1174,7 @@ impl SyncCtx {
         );
         self.state.tombstones.remove(path);
         self.state.pending.remove(path);
+        self.state.pending_file_deletes.remove(path);
         info!("pulled {} ({} bytes)", path, size);
         Ok(true)
     }
@@ -1226,6 +1240,7 @@ impl SyncCtx {
         }
 
         let local_path = self.local_path(path);
+        let mut local_meta = None;
         if local_path.exists() && local_path.is_file() {
             let meta = fs::metadata(&local_path)?;
             let local_mtime = mtime_of(&meta);
@@ -1235,21 +1250,12 @@ impl SyncCtx {
             if local_mtime == mtime && self.machine.tag.as_str() > tag {
                 return Ok(());
             }
-            match trash::trash_file(&self.folder, path, &local_path) {
-                Ok(_) => {}
-                Err(e) => warn!("could not trash {}: {:#}; deleting", path, e),
-            }
-            if local_path.exists() {
-                fs::remove_file(&local_path)?;
-            }
-            info!("deleted {}", path);
+            local_meta = Some((meta.len(), mtime_ns_of(&meta)));
         }
-        if let Some(existing) = self.state.files.remove(path) {
-            let partial =
-                State::partial_dir(&self.folder).join(format!("{}.part", existing.hash));
-            let _ = fs::remove_file(partial);
-        }
-        self.state.pending.remove(path);
+
+        // Record the tombstone before touching the file: even if the file
+        // cannot be removed now, the event is not lost and old copies stay
+        // blocked until the delete succeeds.
         self.state.tombstones.insert(
             path.to_string(),
             Tombstone {
@@ -1257,7 +1263,90 @@ impl SyncCtx {
                 tag: tag.to_string(),
             },
         );
+
+        if let Some((size, mtime_ns)) = local_meta {
+            match self.remove_local(path, &local_path) {
+                Ok(()) => {
+                    info!("deleted {}", path);
+                    self.state.files.remove(path);
+                    self.state.pending.remove(path);
+                    self.state.pending_file_deletes.remove(path);
+                }
+                Err(e) => {
+                    warn!("delete {} failed, will retry: {:#}", path, e);
+                    self.state
+                        .pending_file_deletes
+                        .insert(path.to_string(), PendingDelete { size, mtime_ns });
+                }
+            }
+        } else {
+            if let Some(existing) = self.state.files.remove(path) {
+                let partial =
+                    State::partial_dir(&self.folder).join(format!("{}.part", existing.hash));
+                let _ = fs::remove_file(partial);
+            }
+            self.state.pending.remove(path);
+            self.state.pending_file_deletes.remove(path);
+        }
         Ok(())
+    }
+
+    /// Move a local file to the trash, then remove it. A missing file is fine.
+    fn remove_local(&self, path: &str, local: &Path) -> std::io::Result<()> {
+        if let Err(e) = trash::trash_file(&self.folder, path, local) {
+            warn!("could not trash {}: {:#}; deleting", path, e);
+        }
+        match fs::remove_file(local) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn retry_pending_deletes(&mut self) -> Result<bool> {
+        let pending: Vec<(String, PendingDelete)> = self
+            .state
+            .pending_file_deletes
+            .iter()
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        let mut changed = false;
+        for (path, pending) in pending {
+            if !self.state.tombstones.contains_key(&path) {
+                // A newer version was published or pulled in the meantime.
+                self.state.pending_file_deletes.remove(&path);
+                continue;
+            }
+            let local = self.local_path(&path);
+            if !local.exists() {
+                self.state.files.remove(&path);
+                self.state.pending_file_deletes.remove(&path);
+                changed = true;
+                continue;
+            }
+            let meta = match fs::metadata(&local) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    warn!("metadata {}: {}", local.display(), e);
+                    continue;
+                }
+            };
+            if !pending_delete_matches(&meta, &pending) {
+                // The file changed since the delete event; a later scan wins.
+                debug!("{} changed since delete, dropping pending delete", path);
+                self.state.pending_file_deletes.remove(&path);
+                continue;
+            }
+            match self.remove_local(&path, &local) {
+                Ok(()) => {
+                    info!("deleted {}", path);
+                    self.state.files.remove(&path);
+                    self.state.pending_file_deletes.remove(&path);
+                    changed = true;
+                }
+                Err(e) => warn!("delete {} failed, will retry: {:#}", path, e),
+            }
+        }
+        Ok(changed)
     }
 
     fn process_repair_event(&mut self, data: &Value, _tag: &str) -> Result<()> {
@@ -1498,6 +1587,12 @@ fn mtime_ns_of(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether the file on disk is still the exact version a delete event applied
+/// to, so retrying the delete cannot remove a newer local edit.
+fn pending_delete_matches(meta: &fs::Metadata, pending: &PendingDelete) -> bool {
+    meta.is_file() && meta.len() == pending.size && mtime_ns_of(meta) == pending.mtime_ns
+}
+
 fn set_mtime(path: &Path, mtime: i64) -> Result<()> {
     let modified = UNIX_EPOCH + Duration::from_secs(mtime.max(0) as u64);
     let times = fs::FileTimes::new().set_modified(modified);
@@ -1723,6 +1818,7 @@ pub fn print_status(folder: &Path) -> Result<()> {
     println!("tombstones:   {}", state.tombstones.len());
     println!("pending:      {}", state.pending.len());
     println!("pending dirs: {}", state.pending_dir_deletes.len());
+    println!("pending dels: {}", state.pending_file_deletes.len());
     let conflicts = state
         .files
         .keys()
@@ -1768,6 +1864,22 @@ mod tests {
         );
         let plain = conflict_path(Path::new(".bashrc"), tag, 5);
         assert_eq!(plain, Path::new(".bashrc.sync-conflict-01234567-5"));
+    }
+
+    #[test]
+    fn pending_delete_only_matches_the_same_version() {
+        let path = std::env::temp_dir().join(format!("syncku-pending-{}", rand::random::<u64>()));
+        std::fs::write(&path, b"hello").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let pending = PendingDelete {
+            size: meta.len(),
+            mtime_ns: mtime_ns_of(&meta),
+        };
+        assert!(pending_delete_matches(&meta, &pending));
+        std::fs::write(&path, b"hello world").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert!(!pending_delete_matches(&meta, &pending));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

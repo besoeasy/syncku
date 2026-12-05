@@ -20,6 +20,9 @@ pub struct State {
     pub pending: HashMap<String, PendingFile>,
     #[serde(default)]
     pub pending_dir_deletes: HashSet<String>,
+    /// Remote deletes whose local file could not be removed yet.
+    #[serde(default)]
+    pub pending_file_deletes: HashMap<String, PendingDelete>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -50,6 +53,15 @@ pub struct PendingFile {
     pub tag: String,
     #[serde(default)]
     pub last_repair_at: i64,
+}
+
+/// A file whose delete event arrived but that could not be removed locally.
+/// The size and mtime identify the exact version the delete applied to, so a
+/// later local edit is never deleted.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PendingDelete {
+    pub size: u64,
+    pub mtime_ns: i64,
 }
 
 impl State {
