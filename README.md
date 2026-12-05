@@ -40,19 +40,31 @@ At a glance:
 
 ## Install
 
-Prebuilt static Linux binaries (`amd64`, `arm64`) are attached to each
-[release](https://github.com/besoeasy/syncku/releases):
+Prebuilt binaries for Linux (static musl), macOS and Windows are attached to
+each [release](https://github.com/besoeasy/syncku/releases).
+
+Shell installer (Linux and macOS):
 
 ```bash
-# amd64
-curl -fsSL https://github.com/besoeasy/syncku/releases/latest/download/syncku-linux-amd64 -o syncku
-chmod +x syncku
-sudo install syncku /usr/local/bin/
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/besoeasy/syncku/releases/latest/download/syncku-installer.sh | sh
+```
 
-# arm64
-curl -fsSL https://github.com/besoeasy/syncku/releases/latest/download/syncku-linux-arm64 -o syncku
-chmod +x syncku
-sudo install syncku /usr/local/bin/
+PowerShell installer (Windows):
+
+```powershell
+irm https://github.com/besoeasy/syncku/releases/latest/download/syncku-installer.ps1 | iex
+```
+
+Or download an archive directly. The target triples are
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+`x86_64-apple-darwin`, `aarch64-apple-darwin`,
+`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`:
+
+```bash
+# 64-bit Linux, for example
+curl -fsSL https://github.com/besoeasy/syncku/releases/latest/download/syncku-x86_64-unknown-linux-musl.tar.xz -o syncku.tar.xz
+tar -xJf syncku.tar.xz
+sudo install syncku-x86_64-unknown-linux-musl/syncku /usr/local/bin/
 ```
 
 Or build from source (Rust 1.75+):
