@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use log::debug;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -59,6 +60,10 @@ impl Rabta {
                     }
                 }
             }
+            debug!(
+                "publish attempt {}/{} failed: {}; retrying",
+                attempt, ATTEMPTS, last
+            );
             std::thread::sleep(Duration::from_secs(attempt as u64));
         }
         bail!("relay rejected event: {}", last)
@@ -152,6 +157,10 @@ impl Rabta {
                     }
                 }
             }
+            debug!(
+                "GET {} attempt {}/{} failed: {}; retrying",
+                url, attempt, ATTEMPTS, last
+            );
             std::thread::sleep(Duration::from_secs(attempt as u64));
         }
         bail!("relay request failed for {}: {}", url, last)
