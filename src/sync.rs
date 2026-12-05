@@ -29,6 +29,8 @@ const REPAIR_INTERVAL: i64 = 600;
 // Wait this long after a file's last modification before announcing it, so
 // half-written files are not synced mid-write.
 const SETTLE_SECS: i64 = 100;
+/// Marks files kept when a pull would overwrite an unsynced local edit.
+const CONFLICT_MARKER: &str = ".sync-conflict-";
 const TRANSFER_TEMPLATE: &str =
     "{spinner:.green} {msg} [{bar:28.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})";
 
@@ -879,6 +881,9 @@ impl SyncCtx {
 
         if total == 0 {
             util::ensure_parent(&local_path)?;
+            if local_path.is_file() {
+                self.preserve_local_conflict(path, &local_path, file_hash)?;
+            }
             fs::write(&local_path, b"")?;
             set_mtime(&local_path, mtime)?;
             let meta = fs::metadata(&local_path)?;
@@ -1132,7 +1137,7 @@ impl SyncCtx {
             if final_path.is_dir() {
                 fs::remove_dir(&final_path)
                     .with_context(|| format!("replace directory {}", final_path.display()))?;
-            } else {
+            } else if !self.preserve_local_conflict(path, &final_path, file_hash)? {
                 fs::remove_file(&final_path)?;
             }
         }
@@ -1150,6 +1155,44 @@ impl SyncCtx {
         self.state.tombstones.remove(path);
         self.state.pending.remove(path);
         info!("pulled {} ({} bytes)", path, size);
+        Ok(true)
+    }
+
+    /// Before a pulled version replaces a local file, keep the local copy if
+    /// it changed since the last sync and its content differs from the
+    /// incoming version. Returns true when a conflict copy was made.
+    fn preserve_local_conflict(
+        &self,
+        path: &str,
+        local: &Path,
+        incoming_hash: &str,
+    ) -> Result<bool> {
+        let meta = fs::metadata(local)?;
+        let existing = self.state.files.get(path);
+        if let Some(existing) = existing {
+            if existing.size == meta.len() && existing.mtime_ns == mtime_ns_of(&meta) {
+                return Ok(false);
+            }
+        }
+        let (hash, _, _) = hash_file(local)?;
+        let local_hash = hex::encode(hash);
+        if local_hash == incoming_hash {
+            return Ok(false);
+        }
+        if let Some(existing) = existing {
+            if existing.hash == local_hash {
+                // Only the mtime changed; the content is what we synced.
+                return Ok(false);
+            }
+        }
+        let conflict = unique_conflict_path(local, &self.machine.tag);
+        fs::rename(local, &conflict)
+            .with_context(|| format!("keep conflict copy {}", conflict.display()))?;
+        warn!(
+            "{} changed locally; kept a copy as {}",
+            path,
+            conflict.display()
+        );
         Ok(true)
     }
 
@@ -1385,6 +1428,41 @@ fn under_prefix(key: &str, prefixes: &[String]) -> bool {
 fn deletes_look_suspicious(missing: usize, tracked: usize) -> bool {
     const MIN_TRACKED: usize = 10;
     tracked > MIN_TRACKED && missing * 2 > tracked
+}
+
+/// Name for a diverged local version kept next to the original, in the style
+/// of Syncthing: `name.sync-conflict-<machine>-<time>.ext`.
+fn conflict_path(path: &Path, tag: &str, stamp: i64) -> PathBuf {
+    let tag = &tag[..tag.len().min(8)];
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let name = match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => {
+            format!("{}{}{}-{}.{}", stem, CONFLICT_MARKER, tag, stamp, ext)
+        }
+        _ => format!("{}{}{}-{}", stem, CONFLICT_MARKER, tag, stamp),
+    };
+    path.with_file_name(name)
+}
+
+fn unique_conflict_path(path: &Path, tag: &str) -> PathBuf {
+    let stamp = util::now_secs();
+    let base = conflict_path(path, tag, stamp);
+    if !base.exists() {
+        return base;
+    }
+    let mut n = 1u32;
+    loop {
+        let mut name = base.clone().into_os_string();
+        name.push(format!("-{}", n));
+        let candidate = PathBuf::from(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 fn version_newer(m1: i64, t1: &str, m2: i64, t2: &str) -> bool {
@@ -1632,6 +1710,12 @@ pub fn print_status(folder: &Path) -> Result<()> {
     println!("tombstones:   {}", state.tombstones.len());
     println!("pending:      {}", state.pending.len());
     println!("pending dirs: {}", state.pending_dir_deletes.len());
+    let conflicts = state
+        .files
+        .keys()
+        .filter(|key| key.contains(CONFLICT_MARKER))
+        .count();
+    println!("conflicts:    {}", conflicts);
     Ok(())
 }
 
@@ -1657,6 +1741,18 @@ mod tests {
         assert_eq!(wanted_chunks(&[], 3), vec![0, 1, 2]);
         assert_eq!(wanted_chunks(&[2, 0, 2, 9], 3), vec![0, 2]);
         assert_eq!(wanted_chunks(&[0], 0), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn conflict_name_keeps_stem_and_extension() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let named = conflict_path(Path::new("dir/report.tar.gz"), tag, 1_700_000_000);
+        assert_eq!(
+            named,
+            Path::new("dir/report.tar.sync-conflict-01234567-1700000000.gz")
+        );
+        let plain = conflict_path(Path::new(".bashrc"), tag, 5);
+        assert_eq!(plain, Path::new(".bashrc.sync-conflict-01234567-5"));
     }
 
     #[test]

@@ -226,6 +226,13 @@ with the deletion time and tag, so an old copy that reappears on a peer cannot
 resurrect a deleted file. If a file is deleted and re-created by the same
 machine, the re-creation wins.
 
+A pull never throws away an unsynced local edit: if the file on disk changed
+since the last sync and its content differs from the incoming version, the
+local copy is kept next to it as
+`name.sync-conflict-<machine>-<time>.ext` before the pulled version is
+installed. Conflict copies are ordinary files, so they sync to the other
+machines too; `syncku status` counts them.
+
 ### Empty directories
 
 Directories are mirrored too. A directory create event is published for each
