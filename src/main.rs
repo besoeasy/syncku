@@ -60,14 +60,17 @@ struct Cli {
     /// Overwrite an existing syncku.json when used with --init
     #[arg(long)]
     force: bool,
+
+    /// Show debug logs (-vv for trace)
+    #[arg(long, short = 'v', action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    /// Only show warnings and errors
+    #[arg(long, short = 'q')]
+    quiet: bool,
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
-    )
-    .init();
-
     // Accept the documented "-forever" spelling as well as "--forever".
     let args: Vec<String> = std::env::args()
         .map(|arg| {
@@ -79,6 +82,30 @@ fn main() -> Result<()> {
         })
         .collect();
     let cli = Cli::parse_from(args);
+
+    let default_level = if cli.quiet {
+        "warn"
+    } else {
+        match cli.verbose {
+            0 => "info",
+            1 => "debug",
+            _ => "trace",
+        }
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_level))
+        .format(|buf, record| {
+            use std::io::Write;
+            let level = record.level();
+            let style = buf.default_level_style(level);
+            writeln!(
+                buf,
+                "{} {style}{:<5}{style:#} {}",
+                buf.timestamp_millis(),
+                level,
+                record.args()
+            )
+        })
+        .init();
 
     let folder = cli.folder.clone();
     if cli.init {
