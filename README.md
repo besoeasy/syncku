@@ -144,7 +144,6 @@ automatically and prints a reminder to copy it to the other machines.
   "publickey": "<64 hex chars>",
   "relay": "https://rabta.space",
   "idle_timeout_secs": 3600,
-  "on_demand": true,
   "log_level": "info"
 }
 ```
@@ -155,7 +154,6 @@ automatically and prints a reminder to copy it to the other machines.
 | `publickey` | Ed25519 public key; the Rabta `owner` is `ed25519:<publickey>`. |
 | `relay` | Rabta base URL. |
 | `idle_timeout_secs` | Inactivity before exit; `0` runs forever. |
-| `on_demand` | Announce metadata first and upload content only when a peer asks (default `true`). Set `false` to upload immediately. |
 | `log_level` | `error`, `warn`, `info` (default), `debug` or `trace`; `-v`/`-q` override it. |
 
 Keep `syncku.json` private. Anyone with it can read and write the folder.
@@ -199,8 +197,7 @@ events, delete events, directory events, and repair requests all carry the
 
 ### On-demand transfer
 
-By default only metadata leaves a machine until another machine asks for the
-content:
+Only metadata leaves a machine until another machine asks for the content:
 
 1. A machine that sees a changed file publishes the **file event** (path, file
    hash, size, mtime, chunk count) and nothing else.
@@ -214,8 +211,8 @@ content:
    file, verifies the whole-file hash, and renames it into place.
 
 No machine-to-machine connection is needed: announcements, requests and
-chunks all travel as signed events through the relay. Set
-`"on_demand": false` to restore immediate upload.
+chunks all travel as signed events through the relay. `syncku repair` is the
+explicit way to re-publish file content without a request.
 
 ### Conflict resolution
 

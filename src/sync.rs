@@ -483,11 +483,9 @@ impl SyncCtx {
             !force && existing.as_ref().map(|e| e.hash == fh_hex).unwrap_or(false);
         let ttl = self.ttl;
 
-        // In on-demand mode the file event is announced first and the chunk
-        // events are only published when a peer asks for them. `force` (repair
-        // or --repair) always uploads.
-        let eager = !self.config.on_demand || force;
-        if total > 0 && !content_known && eager {
+        // Content is on-demand: a scan only announces the file event. Chunks
+        // are published when a peer requests them, or on an explicit repair.
+        if total > 0 && !content_known && force {
             let bar = transfer_bar("uploading", rel, size);
             let result = self.upload_chunks(
                 path, rel, &hashes, &fh_hex, size, mtime, total, ttl, &bar,
@@ -570,8 +568,8 @@ impl SyncCtx {
         Ok(())
     }
 
-    /// Encrypt one chunk and publish it as a chunk event. Used by eager upload
-    /// and by on-demand serving, so both produce identical events.
+    /// Encrypt one chunk and publish it as a chunk event. Used by repair
+    /// re-publishing and by on-demand serving, so both produce identical events.
     #[allow(clippy::too_many_arguments)]
     fn publish_chunk(
         &mut self,
@@ -1507,7 +1505,6 @@ pub fn print_status(folder: &Path) -> Result<()> {
     println!("relay:        {}", config.relay_base());
     println!("owner:        {}", config.owner());
     println!("machine tag:  {}", machine.tag);
-    println!("on demand:    {}", config.on_demand);
     println!("log level:    {}", config.log_level);
     println!("last event:   {}", state.last_created_at);
     println!("files known:  {}", state.files.len());

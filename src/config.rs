@@ -16,10 +16,6 @@ fn default_idle() -> u64 {
     DEFAULT_IDLE_SECS
 }
 
-fn default_on_demand() -> bool {
-    true
-}
-
 fn default_log_level() -> String {
     "info".to_string()
 }
@@ -32,10 +28,6 @@ pub struct Config {
     pub relay: String,
     #[serde(default = "default_idle")]
     pub idle_timeout_secs: u64,
-    /// Announce file metadata first and upload chunk content only when a peer
-    /// asks for it. Set to false to upload content immediately.
-    #[serde(default = "default_on_demand")]
-    pub on_demand: bool,
     /// Log verbosity: error, warn, info, debug or trace.
     #[serde(default = "default_log_level")]
     pub log_level: String,
@@ -72,7 +64,6 @@ impl Config {
             publickey: hex::encode(signing.verifying_key().to_bytes()),
             relay: relay.unwrap_or_else(|| DEFAULT_RELAY.to_string()),
             idle_timeout_secs: DEFAULT_IDLE_SECS,
-            on_demand: default_on_demand(),
             log_level: default_log_level(),
         };
         config.validate()?;
