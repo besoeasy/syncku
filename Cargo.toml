@@ -27,3 +27,8 @@ ureq = "2"
 urlencoding = "2"
 walkdir = "2"
 
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
