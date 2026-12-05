@@ -135,9 +135,10 @@ impl SyncCtx {
             self.config.relay_base()
         );
         let mut idle_cycles = 0u32;
+        let trash_ttl = self.config.trash_ttl_secs()?;
         loop {
             let started = Instant::now();
-            if let Err(e) = trash::prune(&self.folder, util::now_secs()) {
+            if let Err(e) = trash::prune(&self.folder, util::now_secs(), trash_ttl) {
                 debug!("trash prune failed: {:#}", e);
             }
             let mut activity = false;

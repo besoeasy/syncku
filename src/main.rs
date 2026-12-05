@@ -177,7 +177,11 @@ fn init(folder: &Path) -> Result<()> {
 fn restore(folder: &Path, path: Option<&str>) -> Result<()> {
     let _lock = lock_folder(folder)?;
     let now = util::now_secs();
-    trash::prune(folder, now)?;
+    let ttl = match Config::load_optional(folder)? {
+        Some(config) => config.trash_ttl_secs()?,
+        None => trash::parse_ttl(trash::DEFAULT_TTL)?,
+    };
+    trash::prune(folder, now, ttl)?;
     match path {
         None => {
             let entries = trash::list(folder)?;
@@ -197,7 +201,7 @@ fn restore(folder: &Path, path: Option<&str>) -> Result<()> {
         }
         Some(path) => {
             let rel = util::encode_rel_path(Path::new(path));
-            let dest = trash::restore(folder, &rel, now)?;
+            let dest = trash::restore(folder, &rel, now, ttl)?;
             println!("restored {}", dest.display());
             Ok(())
         }

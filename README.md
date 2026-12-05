@@ -146,7 +146,8 @@ automatically and prints a reminder to copy it to the other machines.
   "publickey": "<64 hex chars>",
   "relay": "https://rabta.space",
   "idle_timeout_secs": 3600,
-  "log_level": "info"
+  "log_level": "info",
+  "trash_ttl": "48h"
 }
 ```
 
@@ -157,6 +158,7 @@ automatically and prints a reminder to copy it to the other machines.
 | `relay` | Rabta base URL. |
 | `idle_timeout_secs` | Inactivity before exit; `0` runs forever. |
 | `log_level` | `error`, `warn`, `info` (default), `debug` or `trace`; `-v`/`-q` override it. |
+| `trash_ttl` | How long trashed files are kept: minutes, hours or days, e.g. `30m`, `48h` (default) or `2d`. |
 
 Keep `syncku.json` private. Anyone with it can read and write the folder.
 
@@ -238,8 +240,9 @@ machines too; `syncku status` counts them.
 
 Files removed by a remote delete event, and old versions replaced by a pull,
 are moved to `.syncku/trash/` instead of being destroyed. The trash is pruned
-automatically after **48 hours**. It lives inside the sync folder, so it takes
-disk space and is never synced.
+automatically after **48 hours** by default; set `trash_ttl` in `syncku.json`
+to change it (`30m`, `12h`, `7d`, ...). It lives inside the sync folder, so it
+takes disk space and is never synced.
 
 ```bash
 syncku restore ~/notes                    # list entries: age, size, path

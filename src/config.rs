@@ -20,6 +20,10 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
+fn default_trash_ttl() -> String {
+    crate::trash::DEFAULT_TTL.to_string()
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
     pub version: u32,
@@ -31,6 +35,9 @@ pub struct Config {
     /// Log verbosity: error, warn, info, debug or trace.
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// How long trashed files are kept, e.g. "30m", "48h" or "2d".
+    #[serde(default = "default_trash_ttl")]
+    pub trash_ttl: String,
 }
 
 impl Config {
@@ -65,6 +72,7 @@ impl Config {
             relay: DEFAULT_RELAY.to_string(),
             idle_timeout_secs: DEFAULT_IDLE_SECS,
             log_level: default_log_level(),
+            trash_ttl: default_trash_ttl(),
         };
         config.validate()?;
         config.save(folder)?;
@@ -96,6 +104,7 @@ impl Config {
         if !self.relay.starts_with("http://") && !self.relay.starts_with("https://") {
             bail!("relay must start with http:// or https://");
         }
+        self.trash_ttl_secs()?;
         Ok(())
     }
 
@@ -119,6 +128,10 @@ impl Config {
 
     pub fn relay_base(&self) -> String {
         self.relay.trim_end_matches('/').to_string()
+    }
+
+    pub fn trash_ttl_secs(&self) -> Result<i64> {
+        crate::trash::parse_ttl(&self.trash_ttl)
     }
 }
 

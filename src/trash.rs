@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::state::State;
 use crate::util;
 
-/// How long trashed files are kept before they are pruned.
-pub const TTL_SECS: i64 = 48 * 3600;
+/// Trash retention used when `trash_ttl` is not configured.
+pub const DEFAULT_TTL: &str = "48h";
 
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -26,6 +26,29 @@ pub struct Entry {
 
 fn trash_dir(folder: &Path) -> PathBuf {
     State::dir(folder).join("trash")
+}
+
+/// Parse a retention such as `30m`, `48h` or `2d` into seconds.
+pub fn parse_ttl(raw: &str) -> Result<i64> {
+    let text = raw.trim().to_ascii_lowercase();
+    let (value, unit) = text.split_at(text.len().saturating_sub(1));
+    let value: i64 = value
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid duration {:?}", raw))?;
+    let multiplier = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => bail!("duration {:?} must end in m, h or d", raw),
+    };
+    let secs = value
+        .checked_mul(multiplier)
+        .with_context(|| format!("duration {:?} is too large", raw))?;
+    if secs <= 0 {
+        bail!("duration {:?} must be positive", raw);
+    }
+    Ok(secs)
 }
 
 fn read_record(dir: &Path) -> Option<Record> {
@@ -96,8 +119,8 @@ pub fn list(folder: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Drop entries older than the TTL. Returns how many were removed.
-pub fn prune(folder: &Path, now: i64) -> Result<usize> {
+/// Drop entries older than `ttl` seconds. Returns how many were removed.
+pub fn prune(folder: &Path, now: i64, ttl: i64) -> Result<usize> {
     let root = trash_dir(folder);
     if !root.exists() {
         return Ok(0);
@@ -116,7 +139,7 @@ pub fn prune(folder: &Path, now: i64) -> Result<usize> {
         else {
             continue;
         };
-        if now.saturating_sub(at) >= TTL_SECS {
+        if now.saturating_sub(at) >= ttl {
             fs::remove_dir_all(item.path())?;
             removed += 1;
         }
@@ -125,8 +148,8 @@ pub fn prune(folder: &Path, now: i64) -> Result<usize> {
 }
 
 /// Restore the newest trashed copy of `rel` (an encoded relative path).
-pub fn restore(folder: &Path, rel: &str, now: i64) -> Result<PathBuf> {
-    prune(folder, now)?;
+pub fn restore(folder: &Path, rel: &str, now: i64, ttl: i64) -> Result<PathBuf> {
+    prune(folder, now, ttl)?;
     let entries = list(folder)?;
     let entry = entries
         .into_iter()
@@ -147,10 +170,24 @@ pub fn restore(folder: &Path, rel: &str, now: i64) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    const TTL: i64 = 48 * 3600;
+
     fn temp_folder() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("syncku-trash-{}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn ttl_accepts_minutes_hours_days() {
+        assert_eq!(parse_ttl("30m").unwrap(), 1800);
+        assert_eq!(parse_ttl("48h").unwrap(), 172_800);
+        assert_eq!(parse_ttl("2d").unwrap(), 172_800);
+        assert_eq!(parse_ttl(" 1H ").unwrap(), 3600);
+        assert!(parse_ttl("5x").is_err());
+        assert!(parse_ttl("").is_err());
+        assert!(parse_ttl("h").is_err());
+        assert!(parse_ttl("0h").is_err());
     }
 
     #[test]
@@ -163,7 +200,7 @@ mod tests {
         let entries = list(&folder).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "notes.txt");
-        let restored = restore(&folder, "notes.txt", util::now_secs()).unwrap();
+        let restored = restore(&folder, "notes.txt", util::now_secs(), TTL).unwrap();
         assert_eq!(fs::read(&restored).unwrap(), b"hello");
         assert!(list(&folder).unwrap().is_empty());
         let _ = fs::remove_dir_all(&folder);
@@ -176,9 +213,9 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         trash_file(&folder, "a.bin", &file).unwrap();
         let now = util::now_secs();
-        assert_eq!(prune(&folder, now + TTL_SECS - 1).unwrap(), 0);
+        assert_eq!(prune(&folder, now + TTL - 1, TTL).unwrap(), 0);
         assert_eq!(list(&folder).unwrap().len(), 1);
-        assert_eq!(prune(&folder, now + TTL_SECS).unwrap(), 1);
+        assert_eq!(prune(&folder, now + TTL, TTL).unwrap(), 1);
         assert!(list(&folder).unwrap().is_empty());
         let _ = fs::remove_dir_all(&folder);
     }
@@ -191,7 +228,7 @@ mod tests {
         let old = folder.join("keep-old.txt");
         fs::write(&old, b"old").unwrap();
         trash_file(&folder, "keep.txt", &old).unwrap();
-        assert!(restore(&folder, "keep.txt", util::now_secs()).is_err());
+        assert!(restore(&folder, "keep.txt", util::now_secs(), TTL).is_err());
         assert_eq!(fs::read(&keep).unwrap(), b"new");
         let _ = fs::remove_dir_all(&folder);
     }
