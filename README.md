@@ -36,7 +36,7 @@ At a glance:
 | Transport | HTTP(S) to any Rabta relay |
 | Discovery | none needed |
 | Open ports | none |
-| Encryption | AES-256-GCM, 64 KB chunks |
+| Encryption | AES-256-GCM, chunks sized to the relay blob limit |
 | Accounts | none |
 
 ## Install
@@ -184,17 +184,22 @@ without needing a second keypair.
 
 ### Files and chunks
 
-Files are split into 64 KB chunks. Each chunk is encrypted with
-AES-256-GCM:
+Files are split into chunks sized to **half of the relay's per-blob limit**
+(`blobs.max_single_bytes` from `/api/v1/node`, about 11 MB on rabta.space),
+clamped to 64 KB - 64 MB. The limit is read from the relay at startup, because
+the relay clamps its `STORAGE` to free disk at boot and the value can change.
+
+Each chunk is encrypted with AES-256-GCM:
 
 - key = HKDF-SHA256(shared private key, random 16-byte salt, `syncku/chunk/v1`)
 - nonce = random 12 bytes
 - AAD = hex SHA-256 of the plaintext chunk
 
-The encrypted chunk (base64) is embedded in a Rabta event `data`, together with
-the path, file hash, file size, mtime, chunk index, chunk count, and chunk hash.
-A 64 KB chunk becomes an ~87 KB event, comfortably under Rabta's 100 KB event
-limit, at 1 battery unit instead of 100 for a blob.
+The encrypted chunk is uploaded as a Rabta **blob**, wrapped in the `RABTA1`
+container shape the relay requires. A small event then announces it: the blob
+hash in the envelope's `blobs` array (so the relay keeps the blob as long as the
+event lives), plus path, file hash, size, mtime, chunk index/count and chunk
+hash in `data`. Events never carry file bytes, so they stay around 1 KB.
 
 A separate file event announces the finished file and its chunk count. File
 events, delete events, directory events, and repair requests all carry the
@@ -215,8 +220,9 @@ Only metadata leaves a machine until another machine asks for the content:
 3. Any machine that has the file and sees the request checks that its copy
    still matches the requested file hash, then publishes **only the requested
    chunks**.
-4. The requester pages the chunk events for that file hash, fills the partial
-   file, verifies the whole-file hash, and renames it into place.
+4. The requester pages the chunk announcements for that file hash, downloads
+   each blob, decrypts and verifies every chunk, fills the partial file,
+   verifies the whole-file hash, and renames it into place.
 
 No machine-to-machine connection is needed: announcements, requests and
 chunks all travel as signed events through the relay. `syncku verify` hashes
@@ -297,10 +303,9 @@ the file hash before they are moved into place.
 
 ### TTL and idle exit
 
-Events live for **1 hour** when the relay is healthy. If the relay reports
-battery pressure (`peers.battery.remaining / max < 0.75`) or a non-`readwrite`
-mode, the TTL drops to **5 minutes** to spend less. This is the 5-minute to
-1-hour range.
+Every event lives for **1 hour**. The relay prices writes (1 battery unit per
+event, 100 per blob), not TTL hours, so a low battery does not shorten the TTL;
+the relay's battery mode is only logged.
 
 The process exits after 1 hour without a scan change, pull, or successful
 repair. Set `"idle_timeout_secs": 0` to run continuously.
@@ -382,9 +387,9 @@ sudo systemctl enable --now syncku@/home/me/notes.service
 | Symptom | Fix |
 | --- | --- |
 | `another syncku instance is already running` | Stop the other process or remove a stale `.syncku/lock`. |
-| `relay rejected event: HTTP 413` | A chunk event exceeded 100 KB; check the relay's limits. |
+| `relay rejected blob: HTTP 413` | The blob exceeded the relay's limit (its `STORAGE` probably shrank after startup); restart syncku so it re-reads the limit. |
 | Files never arrive | Ensure at least one peer with the data is online and clocks are close. |
-| `relay battery mode is ...` | The relay is under pressure; events use the 5-minute TTL. |
+| `relay battery mode is ...` | The relay is under pressure; writes may be refused until its battery recovers. |
 | New machine joins much later | Keep an existing machine running so it can answer repair requests. |
 
 ## Development

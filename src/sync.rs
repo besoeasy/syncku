@@ -1,6 +1,4 @@
 use anyhow::{bail, Context, Result};
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
@@ -18,14 +16,18 @@ use crate::config::{Config, Machine};
 use crate::crypto;
 use crate::event;
 use crate::manifest;
-use crate::rabta::Rabta;
+use crate::rabta::{self, Rabta};
 use crate::state::{FileState, PendingDelete, PendingFile, State, Tombstone};
 use crate::trash;
-use crate::util::{self, CHUNK_SIZE};
+use crate::util::{self, DEFAULT_CHUNK_SIZE};
 
 const PULL_PAGE: u32 = 100;
-// Chunk events carry ~87 KB of base64 each, so keep pages small to bound RAM.
-const CHUNK_PAGE: u32 = 10;
+// Chunk events only carry metadata now, so a full page is cheap.
+const CHUNK_PAGE: u32 = 100;
+// Chunk size is half of what the relay accepts per blob, leaving room for the
+// container header and for the relay to clamp STORAGE between runs.
+const MIN_CHUNK: usize = 64 * 1024;
+const MAX_CHUNK: usize = 64 * 1024 * 1024;
 const MAX_PAGES: u32 = 100_000;
 // Ask online peers to re-publish missing chunks at most this often.
 const REPAIR_INTERVAL: i64 = 600;
@@ -55,6 +57,8 @@ pub struct SyncCtx {
     pub signing: SigningKey,
     pub verifying: VerifyingKey,
     pub ttl: i64,
+    /// Bytes per chunk: half the relay's per-blob limit.
+    chunk_size: usize,
     pub idle_timeout: Duration,
     pub last_activity: Instant,
     pub ignore: util::IgnoreRules,
@@ -110,41 +114,52 @@ impl SyncCtx {
                 folder.display()
             );
         }
-        let state = State::load(&folder)?;
+        let mut state = State::load(&folder)?;
         let signing = config.signing_key()?;
         let verifying = config.public_key()?;
         let rabta = Rabta::new(&config.relay_base(), &config.owner());
         if let Ok(health) = rabta.health() {
             info!("relay health: {}", health);
         }
-        // Events live for one hour normally. If the relay is running low on
-        // battery (or is read-only), use the 5 minute floor to spend less.
-        let mut ttl = event::DEFAULT_TTL;
-        if let Ok(node) = rabta.node() {
-            let remaining = node
-                .pointer("/peers/battery/remaining")
-                .and_then(|v| v.as_f64());
-            let max = node
-                .pointer("/peers/battery/max")
-                .and_then(|v| v.as_f64());
-            let mode = node
-                .pointer("/peers/battery/mode")
-                .and_then(|v| v.as_str());
-            if let (Some(remaining), Some(max)) = (remaining, max) {
-                // Below the readwrite tier the relay is under battery
-                // pressure, so keep events short-lived.
-                if max > 0.0 && remaining / max < 0.75 {
-                    ttl = event::MIN_TTL;
+        // Every event lives for one hour. The relay prices writes, not TTL
+        // hours, so adapting the TTL to battery pressure bought nothing.
+        let ttl = event::DEFAULT_TTL;
+        // Chunk size follows the relay's per-blob limit, read once at startup.
+        let mut chunk_size = DEFAULT_CHUNK_SIZE;
+        match rabta.node() {
+            Ok(node) => {
+                let limits = rabta::parse_limits(&node);
+                chunk_size = chunk_size_for(limits.blob_max);
+                info!(
+                    "relay blob limit {} B -> chunk size {} B",
+                    limits.blob_max, chunk_size
+                );
+                let mode = node
+                    .pointer("/peers/local_battery/mode")
+                    .and_then(|v| v.as_str());
+                if let Some(mode) = mode {
+                    if mode != "readwrite" {
+                        warn!("relay battery mode is {}; publishes may be limited", mode);
+                    }
+                }
+                let remaining = node
+                    .pointer("/peers/local_battery/remaining")
+                    .and_then(|v| v.as_f64());
+                let max = node
+                    .pointer("/peers/local_battery/max")
+                    .and_then(|v| v.as_f64());
+                if let (Some(remaining), Some(max)) = (remaining, max) {
+                    if max > 0.0 && remaining / max < 0.75 {
+                        debug!("relay battery low: {}/{}", remaining, max);
+                    }
                 }
             }
-            if let Some(mode) = mode {
-                if mode != "readwrite" {
-                    warn!("relay battery mode is {}; publishes may be limited", mode);
-                    ttl = event::MIN_TTL;
-                }
-            }
-            debug!("relay battery: {}/{} ttl={}s", remaining.unwrap_or(0.0), max.unwrap_or(0.0), ttl);
+            Err(e) => warn!(
+                "relay node info unavailable, using {} byte chunks: {:#}",
+                chunk_size, e
+            ),
         }
+        state.chunk_size = chunk_size as u64;
         let ignore = util::IgnoreRules::load(&folder)?;
         Ok(Self {
             folder,
@@ -155,6 +170,7 @@ impl SyncCtx {
             signing,
             verifying,
             ttl,
+            chunk_size,
             idle_timeout,
             last_activity: Instant::now(),
             ignore,
@@ -518,10 +534,10 @@ impl SyncCtx {
         let total = if size == 0 {
             0
         } else {
-            size.div_ceil(CHUNK_SIZE as u64) as u32
+            size.div_ceil(self.chunk_size as u64) as u32
         };
 
-        let (file_hash, hashed_size, hashed_chunks) = hash_file(path)?;
+        let (file_hash, hashed_size, hashed_chunks) = hash_file(path, self.chunk_size)?;
         if hashed_size != size || hashed_chunks != total {
             debug!("{} changed while hashing, will retry", rel);
             return Ok(false);
@@ -608,7 +624,9 @@ impl SyncCtx {
             plaintext,
             chunk_hash.as_bytes(),
         )?;
-        let ciphertext = BASE64.encode(&encrypted.ciphertext);
+        let body =
+            crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
+        let blob_hash = self.rabta.put_blob(&body)?;
         let data = event::chunk_data(
             &self.machine.tag,
             rel,
@@ -618,10 +636,8 @@ impl SyncCtx {
             index,
             total,
             &chunk_hash,
+            self.chunk_size as u32,
             plaintext.len() as u32,
-            &encrypted.salt,
-            &encrypted.nonce,
-            &ciphertext,
         );
         let labels = event::chunk_labels(&self.machine.tag, &chunk_hash, fh_hex);
         let envelope = event::make_envelope(
@@ -629,7 +645,7 @@ impl SyncCtx {
             &self.config.owner(),
             data,
             labels,
-            vec![],
+            vec![blob_hash],
             ttl,
         )?;
         self.rabta.publish(&envelope)
@@ -648,7 +664,7 @@ impl SyncCtx {
         let total = if size == 0 {
             0
         } else {
-            size.div_ceil(CHUNK_SIZE as u64) as u32
+            size.div_ceil(self.chunk_size as u64) as u32
         };
         let wanted = wanted_chunks(requested, total);
         if wanted.is_empty() {
@@ -656,10 +672,12 @@ impl SyncCtx {
         }
         let ttl = self.ttl;
         let mut file = File::open(path)?;
-        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut buf = vec![0u8; self.chunk_size];
         let mut served = 0u32;
         for index in wanted {
-            file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+            file.seek(SeekFrom::Start(
+                index as u64 * self.chunk_size as u64,
+            ))?;
             let n = read_chunk(&mut file, &mut buf)?;
             if n == 0 {
                 break;
@@ -839,6 +857,11 @@ impl SyncCtx {
     }
 
     fn pending_is_stale(&self, path: &str, p: &PendingFile) -> bool {
+        // The relay's blob limit moved, so this download was chunked with a
+        // size we no longer use and its offsets cannot be trusted.
+        if p.total != p.size.div_ceil(self.chunk_size as u64) as u32 {
+            return true;
+        }
         if let Some(tombstone) = self.state.tombstones.get(path) {
             let same_machine = tombstone.tag == p.tag;
             if !same_machine
@@ -893,7 +916,7 @@ impl SyncCtx {
         let expected = if size == 0 {
             0
         } else {
-            size.div_ceil(CHUNK_SIZE as u64) as u32
+            size.div_ceil(self.chunk_size as u64) as u32
         };
         if total != expected {
             bail!("file event has inconsistent chunk count");
@@ -1012,6 +1035,7 @@ impl SyncCtx {
         if !safe_event_path(path) {
             bail!("unsafe path in pending download: {}", path);
         }
+        let chunk_size = self.chunk_size;
         let was_pending = self.state.pending.contains_key(path);
         let target = self
             .state
@@ -1045,7 +1069,11 @@ impl SyncCtx {
         }
         let bar = transfer_bar("downloading", path, size);
         if resuming {
-            bar.set_position(have.iter().map(|&index| chunk_len(size, index)).sum());
+            bar.set_position(
+                have.iter()
+                    .map(|&index| chunk_len(size, index, chunk_size))
+                    .sum(),
+            );
         }
 
         let label = format!("file:{}", file_hash);
@@ -1087,31 +1115,28 @@ impl SyncCtx {
                     Some(h) => h,
                     None => continue,
                 };
-                let salt_hex = match data.get("sa").and_then(|v| v.as_str()) {
-                    Some(s) => s,
+                let plaintext_len = match data.get("z").and_then(|v| v.as_u64()) {
+                    Some(z) => z as usize,
                     None => continue,
                 };
-                let nonce_hex = match data.get("no").and_then(|v| v.as_str()) {
-                    Some(s) => s,
+                let blob_hash = match envelope
+                    .get("blobs")
+                    .and_then(|v| v.as_array())
+                    .and_then(|items| items.first())
+                    .and_then(|v| v.as_str())
+                {
+                    Some(h) => h,
                     None => continue,
                 };
-                let ciphertext_b64 = match data.get("d").and_then(|v| v.as_str()) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let salt_bytes = hex::decode(salt_hex)?;
-                let nonce_bytes = hex::decode(nonce_hex)?;
-                if salt_bytes.len() != 16 || nonce_bytes.len() != 12 {
-                    continue;
-                }
-                let mut salt = [0u8; 16];
-                salt.copy_from_slice(&salt_bytes);
-                let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&nonce_bytes);
-                let ciphertext = match BASE64.decode(ciphertext_b64) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
+                let body = self.rabta.get_blob(blob_hash)?;
+                let (salt, nonce, ciphertext) =
+                    match crypto::unwrap_container(&body, plaintext_len) {
+                        Ok(parts) => parts,
+                        Err(e) => {
+                            debug!("bad blob for {}:{}: {:#}", file_hash, index, e);
+                            continue;
+                        }
+                    };
                 let plaintext = match crypto::decrypt_chunk(
                     &self.signing.to_bytes(),
                     &salt,
@@ -1132,7 +1157,7 @@ impl SyncCtx {
                     warn!("chunk hash mismatch for {}:{}", file_hash, index);
                     continue;
                 }
-                partial.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+                partial.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
                 partial.write_all(&plaintext)?;
                 received[index as usize] = true;
                 received_count += 1;
@@ -1212,7 +1237,7 @@ impl SyncCtx {
             return Ok(false);
         }
 
-        if let Err(e) = verify_file_hash(&partial_path, file_hash, total) {
+        if let Err(e) = verify_file_hash(&partial_path, file_hash, total, chunk_size) {
             let _ = fs::remove_file(&partial_path);
             if let Some(entry) = self.state.pending.get_mut(path) {
                 // The partial is gone: never trust the old chunk list again.
@@ -1268,7 +1293,7 @@ impl SyncCtx {
                 return Ok(false);
             }
         }
-        let (hash, _, _) = hash_file(local)?;
+        let (hash, _, _) = hash_file(local, self.chunk_size)?;
         let local_hash = hex::encode(hash);
         if local_hash == incoming_hash {
             return Ok(false);
@@ -1509,7 +1534,7 @@ impl SyncCtx {
                     let total = if claim.size == 0 {
                         0
                     } else {
-                        claim.size.div_ceil(CHUNK_SIZE as u64) as u32
+                        claim.size.div_ceil(self.chunk_size as u64) as u32
                     };
                     self.state.pending.insert(
                         path,
@@ -1812,6 +1837,12 @@ impl SyncCtx {
     }
 }
 
+/// Half the relay's blob limit (with sane bounds): large enough to cut round
+/// trips, small enough that the container and event overhead always fit.
+fn chunk_size_for(blob_max: u64) -> usize {
+    (blob_max / 2).clamp(MIN_CHUNK as u64, MAX_CHUNK as u64) as usize
+}
+
 /// A file is settled once it has been quiet for SETTLE_SECS. A future mtime
 /// (clock skew) counts as settled instead of waiting for the clock to catch up.
 fn is_settled(now: i64, mtime: i64) -> bool {
@@ -1951,11 +1982,11 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> Result<usize> {
 
 /// Stream a file and return (file hash, size, chunk count). The file hash is
 /// SHA-256 over the concatenated raw chunk digests, matching `crypto::file_hash`.
-fn hash_file(path: &Path) -> Result<([u8; 32], u64, u32)> {
+fn hash_file(path: &Path, chunk_size: usize) -> Result<([u8; 32], u64, u32)> {
     use sha2::{Digest, Sha256};
 
     let mut file = File::open(path)?;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; chunk_size];
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let mut chunks = 0u32;
@@ -1981,9 +2012,9 @@ fn transfer_bar(action: &str, path: &str, size: u64) -> ProgressBar {
     bar
 }
 
-fn chunk_len(size: u64, index: u32) -> u64 {
-    let start = index as u64 * CHUNK_SIZE as u64;
-    size.saturating_sub(start).min(CHUNK_SIZE as u64)
+fn chunk_len(size: u64, index: u32, chunk_size: usize) -> u64 {
+    let start = index as u64 * chunk_size as u64;
+    size.saturating_sub(start).min(chunk_size as u64)
 }
 
 /// Which chunks to serve for a request: the requested ones (filtered to the
@@ -2003,9 +2034,9 @@ fn wanted_chunks(requested: &[u32], total: u32) -> Vec<u32> {
     wanted
 }
 
-fn verify_file_hash(path: &Path, expected: &str, total: u32) -> Result<()> {
+fn verify_file_hash(path: &Path, expected: &str, total: u32, chunk_size: usize) -> Result<()> {
     let mut file = File::open(path)?;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; chunk_size];
     let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(total as usize);
     loop {
         let n = read_chunk(&mut file, &mut buf)?;
@@ -2028,6 +2059,13 @@ fn verify_file_hash(path: &Path, expected: &str, total: u32) -> Result<()> {
 /// Reports files that are new, changed/corrupted, or missing on disk.
 pub fn verify_folder(folder: &Path) -> Result<()> {
     let state = State::load(folder)?;
+    // Hash with the chunk size the state was written with, so unchanged
+    // files still match even if the relay's limit moved since.
+    let chunk_size = if state.chunk_size == 0 {
+        DEFAULT_CHUNK_SIZE
+    } else {
+        state.chunk_size as usize
+    };
     let ignore = util::IgnoreRules::load(folder)?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut new_files: Vec<String> = Vec::new();
@@ -2083,7 +2121,7 @@ pub fn verify_folder(folder: &Path) -> Result<()> {
         }
         let rel_str = util::encode_rel_path(rel);
         seen.insert(rel_str.clone());
-        let (file_hash, _, _) = match hash_file(path) {
+        let (file_hash, _, _) = match hash_file(path, chunk_size) {
             Ok(hashed) => hashed,
             Err(e) => {
                 warn!("hash {}: {:#}", rel.display(), e);
@@ -2172,11 +2210,27 @@ mod tests {
     }
 
     #[test]
+    fn chunk_size_is_half_the_relay_blob_limit() {
+        assert_eq!(chunk_size_for(23_383_166), 11_691_583);
+        assert_eq!(chunk_size_for(100_000), MIN_CHUNK);
+        assert_eq!(chunk_size_for(u64::MAX), MAX_CHUNK);
+    }
+
+    #[test]
     fn chunk_len_covers_partial_last_chunk() {
-        assert_eq!(chunk_len(100, 0), 100);
-        assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 0), CHUNK_SIZE as u64);
-        assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 1), 5);
-        assert_eq!(chunk_len(CHUNK_SIZE as u64 + 5, 2), 0);
+        assert_eq!(chunk_len(100, 0, DEFAULT_CHUNK_SIZE), 100);
+        assert_eq!(
+            chunk_len(DEFAULT_CHUNK_SIZE as u64 + 5, 0, DEFAULT_CHUNK_SIZE),
+            DEFAULT_CHUNK_SIZE as u64
+        );
+        assert_eq!(
+            chunk_len(DEFAULT_CHUNK_SIZE as u64 + 5, 1, DEFAULT_CHUNK_SIZE),
+            5
+        );
+        assert_eq!(
+            chunk_len(DEFAULT_CHUNK_SIZE as u64 + 5, 2, DEFAULT_CHUNK_SIZE),
+            0
+        );
     }
 
     #[test]
@@ -2266,12 +2320,14 @@ mod tests {
     #[test]
     fn hash_file_matches_chunk_hashes() {
         let path = std::env::temp_dir().join(format!("syncku-hash-{}.bin", rand::random::<u64>()));
-        let data: Vec<u8> = (0..(CHUNK_SIZE + 1234)).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..(DEFAULT_CHUNK_SIZE + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
         std::fs::write(&path, &data).unwrap();
-        let (file_hash, size, chunks) = hash_file(&path).unwrap();
+        let (file_hash, size, chunks) = hash_file(&path, DEFAULT_CHUNK_SIZE).unwrap();
         let _ = std::fs::remove_file(&path);
         let chunk_hashes: Vec<[u8; 32]> =
-            data.chunks(CHUNK_SIZE).map(crypto::sha256).collect();
+            data.chunks(DEFAULT_CHUNK_SIZE).map(crypto::sha256).collect();
         assert_eq!(size, data.len() as u64);
         assert_eq!(chunks, 2);
         assert_eq!(file_hash, crypto::file_hash(&chunk_hashes));

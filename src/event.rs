@@ -7,8 +7,9 @@ use crate::util::now_secs;
 
 /// Rabta rejects events larger than 100 KB (100 * 1000 bytes).
 pub const MAX_EVENT_BYTES: usize = 100_000;
+/// Every event lives for one hour. The relay allows 60 seconds to 400 days,
+/// and its battery price is per write, not per hour of TTL.
 pub const DEFAULT_TTL: i64 = 3600;
-pub const MIN_TTL: i64 = 300;
 
 pub fn make_envelope(
     signing: &SigningKey,
@@ -141,6 +142,9 @@ pub fn dir_labels(tag: &str, kind: &str) -> Vec<String> {
     ]
 }
 
+/// Announce one chunk that was uploaded as a blob. The blob hash travels in
+/// the envelope's `blobs` array (so the relay claims it); this metadata names
+/// the chunk it holds.
 #[allow(clippy::too_many_arguments)]
 pub fn chunk_data(
     tag: &str,
@@ -152,12 +156,10 @@ pub fn chunk_data(
     total: u32,
     chunk_hash: &str,
     chunk_size: u32,
-    salt: &[u8; 16],
-    nonce: &[u8; 12],
-    ciphertext_b64: &str,
+    plaintext_len: u32,
 ) -> Value {
     json!({
-        "v": 1,
+        "v": 2,
         "k": "c",
         "t": tag,
         "p": path,
@@ -167,10 +169,8 @@ pub fn chunk_data(
         "i": index,
         "n": total,
         "h": chunk_hash,
-        "z": chunk_size,
-        "sa": hex::encode(salt),
-        "no": hex::encode(nonce),
-        "d": ciphertext_b64,
+        "cs": chunk_size,
+        "z": plaintext_len,
     })
 }
 
@@ -268,9 +268,8 @@ mod tests {
     }
 
     #[test]
-    fn full_chunk_event_fits_relay_limit() {
+    fn chunk_event_carries_no_payload() {
         let signing = SigningKey::from_bytes(&[5u8; 32]);
-        let ciphertext = "A".repeat(crate::util::CHUNK_SIZE + 16);
         let data = chunk_data(
             "tag",
             "some/deep/path/file.bin",
@@ -280,21 +279,22 @@ mod tests {
             3,
             62,
             &"a".repeat(64),
-            crate::util::CHUNK_SIZE as u32,
-            &[0u8; 16],
-            &[0u8; 12],
-            &ciphertext,
+            64 * 1024,
+            64 * 1024,
         );
+        assert!(data.get("d").is_none());
+        let blob_hash = "b".repeat(64);
         let envelope = make_envelope(
             &signing,
             "ed25519:aa",
             data,
             chunk_labels("tag", &"a".repeat(64), &"f".repeat(64)),
-            vec![],
+            vec![blob_hash.clone()],
             3600,
         )
         .unwrap();
+        assert_eq!(envelope["blobs"][0], serde_json::json!(blob_hash));
         let size = serde_json::to_vec(&envelope).unwrap().len();
-        assert!(size <= MAX_EVENT_BYTES, "event was {} bytes", size);
+        assert!(size < MAX_EVENT_BYTES / 10, "event was {} bytes", size);
     }
 }

@@ -5,7 +5,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-pub const CHUNK_SIZE: usize = 64 * 1024;
+/// Chunk size used when the relay's blob limit cannot be read.
+pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 pub const IGNORE_NAME: &str = ".synckuignore";
 
 #[derive(Clone)]

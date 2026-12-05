@@ -10,6 +10,9 @@ use crate::util::write_atomic;
 pub struct State {
     #[serde(default)]
     pub last_created_at: i64,
+    /// Chunk size the stored hashes were computed with (0 = the default).
+    #[serde(default)]
+    pub chunk_size: u64,
     #[serde(default)]
     pub files: HashMap<String, FileState>,
     #[serde(default)]

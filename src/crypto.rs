@@ -9,6 +9,16 @@ use sha2::{Digest, Sha256};
 
 pub const CHUNK_INFO: &[u8] = b"syncku/chunk/v1";
 
+/// The relay only stores blobs that look like its own encrypted container:
+/// magic, version, a 16-byte salt, ciphertext and a 16-byte tag, at least
+/// 64 bytes. It validates the shape, not the contents, so our AES-GCM chunk
+/// is carried inside it unchanged.
+const CONTAINER_MAGIC: &[u8; 6] = b"RABTA1";
+const CONTAINER_VERSION: u8 = 1;
+const CONTAINER_MIN: usize = 64;
+/// magic(6) + version(1) + salt(16) + nonce(12)
+const CONTAINER_HEADER: usize = 7 + 16 + 12;
+
 pub struct EncryptedChunk {
     pub salt: [u8; 16],
     pub nonce: [u8; 12],
@@ -145,6 +155,52 @@ pub fn decrypt_chunk(
     Ok(plaintext)
 }
 
+/// Wrap an encrypted chunk in the RABTA1 shape the relay expects. Padding to
+/// the 64-byte minimum is ignored on the way back.
+pub fn wrap_container(salt: &[u8; 16], nonce: &[u8; 12], ciphertext: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CONTAINER_HEADER + ciphertext.len() + 16);
+    out.extend_from_slice(CONTAINER_MAGIC);
+    out.push(CONTAINER_VERSION);
+    out.extend_from_slice(salt);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(ciphertext);
+    if out.len() < CONTAINER_MIN {
+        out.resize(CONTAINER_MIN, 0);
+    }
+    out
+}
+
+/// Take a container apart. `plaintext_len` is the chunk's plaintext size, so
+/// the ciphertext length (with its 16-byte tag) is known and any padding is
+/// ignored.
+pub fn unwrap_container(
+    body: &[u8],
+    plaintext_len: usize,
+) -> Result<([u8; 16], [u8; 12], Vec<u8>)> {
+    if body.len() < CONTAINER_HEADER + 16 {
+        bail!("blob is only {} bytes", body.len());
+    }
+    if &body[..6] != CONTAINER_MAGIC {
+        bail!("blob does not start with RABTA1");
+    }
+    if body[6] != CONTAINER_VERSION {
+        bail!("unsupported blob container version {}", body[6]);
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&body[7..23]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&body[23..35]);
+    let ciphertext_len = plaintext_len + 16;
+    if body.len() < CONTAINER_HEADER + ciphertext_len {
+        bail!("blob is shorter than its chunk");
+    }
+    Ok((
+        salt,
+        nonce,
+        body[CONTAINER_HEADER..CONTAINER_HEADER + ciphertext_len].to_vec(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +236,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn container_roundtrip_handles_padding() {
+        let salt = [3u8; 16];
+        let nonce = [4u8; 12];
+        // A one-byte chunk is smaller than the relay minimum and gets padded.
+        let body = wrap_container(&salt, &nonce, &[7u8; 17]);
+        assert_eq!(body.len(), CONTAINER_MIN);
+        assert_eq!(&body[..6], b"RABTA1");
+        let (got_salt, got_nonce, ciphertext) = unwrap_container(&body, 1).unwrap();
+        assert_eq!(got_salt, salt);
+        assert_eq!(got_nonce, nonce);
+        assert_eq!(ciphertext, vec![7u8; 17]);
+
+        // Larger payloads are not padded.
+        let body = wrap_container(&salt, &nonce, &[9u8; 1000]);
+        assert_eq!(body.len(), CONTAINER_HEADER + 1000);
+        let (_, _, ciphertext) = unwrap_container(&body, 984).unwrap();
+        assert_eq!(ciphertext.len(), 1000);
+    }
+
+    #[test]
+    fn container_rejects_foreign_bodies() {
+        assert!(unwrap_container(b"not a container at all, definitely not", 1).is_err());
+        let mut body = wrap_container(&[0u8; 16], &[0u8; 12], &[1u8; 32]);
+        body[6] = 9;
+        assert!(unwrap_container(&body, 16).is_err());
+        // Claims a larger chunk than the body holds.
+        assert!(unwrap_container(&body, 10_000).is_err());
     }
 
     #[test]
