@@ -39,7 +39,6 @@ pub struct SyncCtx {
     pub verifying: VerifyingKey,
     pub ttl: i64,
     pub idle_timeout: Duration,
-    pub repair: bool,
     pub last_activity: Instant,
     pub ignore: util::IgnoreRules,
     _lock: File,
@@ -51,7 +50,6 @@ impl SyncCtx {
         config: Config,
         machine: Machine,
         idle_timeout: Duration,
-        repair: bool,
     ) -> Result<Self> {
         State::prepare_dirs(&folder)?;
         let lock_path = State::lock_path(&folder);
@@ -114,7 +112,6 @@ impl SyncCtx {
             verifying,
             ttl,
             idle_timeout,
-            repair,
             last_activity: Instant::now(),
             ignore,
             _lock: lock,
@@ -156,9 +153,6 @@ impl SyncCtx {
                 warn!("state save failed: {:#}", e);
             }
             debug!("cycle finished in {:.2}s", started.elapsed().as_secs_f64());
-            if self.repair {
-                break;
-            }
             if self.last_activity.elapsed() >= self.idle_timeout {
                 info!(
                     "idle for {}s, exiting",
@@ -270,14 +264,12 @@ impl SyncCtx {
             let mtime_ns = mtime_ns_of(&meta);
             let rel_str = util::encode_rel_path(rel);
             seen_files.insert(rel_str.clone());
-            if !self.repair {
-                if let Some(existing) = self.state.files.get(&rel_str) {
-                    if existing.size == size && existing.mtime_ns == mtime_ns {
-                        continue;
-                    }
+            if let Some(existing) = self.state.files.get(&rel_str) {
+                if existing.size == size && existing.mtime_ns == mtime_ns {
+                    continue;
                 }
             }
-            match self.publish_file(path, &rel_str, size, mtime, mtime_ns, self.repair) {
+            match self.publish_file(path, &rel_str, size, mtime, mtime_ns) {
                 Ok(true) => published = true,
                 Ok(false) => {}
                 Err(e) => warn!("publish {}: {:#}", rel.display(), e),
@@ -432,7 +424,6 @@ impl SyncCtx {
         size: u64,
         mtime: i64,
         mtime_ns: i64,
-        force: bool,
     ) -> Result<bool> {
         let total = if size == 0 {
             0
@@ -440,52 +431,23 @@ impl SyncCtx {
             size.div_ceil(CHUNK_SIZE as u64) as u32
         };
 
-        let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(total as usize);
-        {
-            let mut file = File::open(path)?;
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            loop {
-                let n = read_chunk(&mut file, &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hashes.push(crypto::sha256(&buf[..n]));
-            }
-        }
-        if hashes.len() as u32 != total {
+        let (file_hash, hashed_size, hashed_chunks) = hash_file(path)?;
+        if hashed_size != size || hashed_chunks != total {
             debug!("{} changed while hashing, will retry", rel);
             return Ok(false);
         }
-        let fh_hex = hex::encode(crypto::file_hash(&hashes));
+        let fh_hex = hex::encode(file_hash);
 
-        let existing = self.state.files.get(rel).cloned();
-        if !force {
-            if let Some(existing) = &existing {
-                if existing.hash == fh_hex
-                    && existing.size == size
-                    && existing.mtime == mtime
-                    && existing.mtime_ns == mtime_ns
-                {
-                    return Ok(false);
-                }
+        if let Some(existing) = self.state.files.get(rel) {
+            if existing.hash == fh_hex
+                && existing.size == size
+                && existing.mtime == mtime
+                && existing.mtime_ns == mtime_ns
+            {
+                return Ok(false);
             }
         }
-        // If only metadata changed we can reuse the chunks already on the relay
-        // and publish just the file event.
-        let content_known =
-            !force && existing.as_ref().map(|e| e.hash == fh_hex).unwrap_or(false);
         let ttl = self.ttl;
-
-        // Content is on-demand: a scan only announces the file event. Chunks
-        // are published when a peer requests them, or on an explicit repair.
-        if total > 0 && !content_known && force {
-            let bar = transfer_bar("uploading", rel, size);
-            let result = self.upload_chunks(
-                path, rel, &hashes, &fh_hex, size, mtime, total, ttl, &bar,
-            );
-            bar.finish_and_clear();
-            result?;
-        }
 
         let after = fs::metadata(path)?;
         if after.len() != size
@@ -534,34 +496,8 @@ impl SyncCtx {
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn upload_chunks(
-        &mut self,
-        path: &Path,
-        rel: &str,
-        hashes: &[[u8; 32]],
-        fh_hex: &str,
-        size: u64,
-        mtime: i64,
-        total: u32,
-        ttl: i64,
-        bar: &ProgressBar,
-    ) -> Result<()> {
-        let mut file = File::open(path)?;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        for (index, _hash) in hashes.iter().enumerate() {
-            let n = read_chunk(&mut file, &mut buf)?;
-            if n == 0 {
-                bail!("file shrank during upload");
-            }
-            self.publish_chunk(rel, fh_hex, size, mtime, index as u32, total, &buf[..n], ttl)?;
-            bar.inc(n as u64);
-        }
-        Ok(())
-    }
-
-    /// Encrypt one chunk and publish it as a chunk event. Used by repair
-    /// re-publishing and by on-demand serving, so both produce identical events.
+    /// Encrypt one chunk and publish it as a chunk event. Used when serving
+    /// a peer's request.
     #[allow(clippy::too_many_arguments)]
     fn publish_chunk(
         &mut self,
@@ -1377,6 +1313,16 @@ impl SyncCtx {
     }
 }
 
+fn print_limited(label: &str, items: &[String]) {
+    const LIMIT: usize = 20;
+    for rel in items.iter().take(LIMIT) {
+        println!("{label}{rel}");
+    }
+    if items.len() > LIMIT {
+        println!("{label}... and {} more", items.len() - LIMIT);
+    }
+}
+
 fn safe_event_path(path: &str) -> bool {
     util::is_safe_rel(path) && !util::is_skipped_rel(&util::decode_rel_path(path))
 }
@@ -1434,6 +1380,28 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
+/// Stream a file and return (file hash, size, chunk count). The file hash is
+/// SHA-256 over the concatenated raw chunk digests, matching `crypto::file_hash`.
+fn hash_file(path: &Path) -> Result<([u8; 32], u64, u32)> {
+    use sha2::{Digest, Sha256};
+
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut chunks = 0u32;
+    loop {
+        let n = read_chunk(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(crypto::sha256(&buf[..n]));
+        size += n as u64;
+        chunks += 1;
+    }
+    Ok((hasher.finalize().into(), size, chunks))
+}
+
 fn transfer_bar(action: &str, path: &str, size: u64) -> ProgressBar {
     let bar = ProgressBar::new(size);
     if let Ok(style) = ProgressStyle::with_template(TRANSFER_TEMPLATE) {
@@ -1487,6 +1455,117 @@ fn verify_file_hash(path: &Path, expected: &str, total: u32) -> Result<()> {
     Ok(())
 }
 
+/// Check the folder against the last synced state using content hashes.
+/// Reports files that are new, changed/corrupted, or missing on disk.
+pub fn verify_folder(folder: &Path) -> Result<()> {
+    let state = State::load(folder)?;
+    let ignore = util::IgnoreRules::load(folder)?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut new_files: Vec<String> = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
+    let mut ok = 0u32;
+    let mut nested_roots: Vec<String> = Vec::new();
+
+    let walker = WalkDir::new(folder)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(folder) {
+                if ignore.is_ignored(rel, entry.file_type().is_dir()) {
+                    return false;
+                }
+            }
+            if entry.file_type().is_dir() {
+                let name = entry.file_name().to_string_lossy();
+                if name == ".syncku" {
+                    return false;
+                }
+                if entry.path().join(crate::config::CONFIG_NAME).exists() {
+                    if let Ok(rel) = entry.path().strip_prefix(folder) {
+                        nested_roots.push(util::encode_rel_path(rel));
+                    }
+                    return false;
+                }
+            }
+            true
+        });
+
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!("walk error: {}", e);
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let rel = match path.strip_prefix(folder) {
+            Ok(rel) => rel,
+            Err(_) => continue,
+        };
+        if util::is_skipped_rel(rel) {
+            continue;
+        }
+        let rel_str = util::encode_rel_path(rel);
+        seen.insert(rel_str.clone());
+        let (file_hash, _, _) = match hash_file(path) {
+            Ok(hashed) => hashed,
+            Err(e) => {
+                warn!("hash {}: {:#}", rel.display(), e);
+                continue;
+            }
+        };
+        let hash_hex = hex::encode(file_hash);
+        match state.files.get(&rel_str) {
+            Some(existing) if existing.hash == hash_hex => ok += 1,
+            Some(_) => changed.push(rel_str),
+            None => new_files.push(rel_str),
+        }
+    }
+
+    let missing: Vec<String> = state
+        .files
+        .keys()
+        .filter(|key| {
+            !seen.contains(*key)
+                && !under_prefix(key, &nested_roots)
+                && !ignore.is_ignored(&util::decode_rel_path(key), false)
+        })
+        .cloned()
+        .collect();
+
+    println!("folder:   {}", folder.display());
+    println!(
+        "checked:  {} files ({} ok, {} changed, {} new, {} missing)",
+        seen.len(),
+        ok,
+        changed.len(),
+        new_files.len(),
+        missing.len()
+    );
+    if !state.pending.is_empty() {
+        println!("pending:  {} downloads", state.pending.len());
+    }
+    print_limited("changed:  ", &changed);
+    print_limited("missing:  ", &missing);
+    print_limited("new:      ", &new_files);
+
+    if !changed.is_empty() || !missing.is_empty() {
+        bail!(
+            "{} changed and {} missing file(s)",
+            changed.len(),
+            missing.len()
+        );
+    }
+    Ok(())
+}
+
 pub fn print_status(folder: &Path) -> Result<()> {
     let config = Config::load(folder)?;
     let machine = Machine::load_or_create(folder)?;
@@ -1527,5 +1606,19 @@ mod tests {
         assert_eq!(wanted_chunks(&[], 3), vec![0, 1, 2]);
         assert_eq!(wanted_chunks(&[2, 0, 2, 9], 3), vec![0, 2]);
         assert_eq!(wanted_chunks(&[0], 0), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn hash_file_matches_chunk_hashes() {
+        let path = std::env::temp_dir().join(format!("syncku-hash-{}.bin", rand::random::<u64>()));
+        let data: Vec<u8> = (0..(CHUNK_SIZE + 1234)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let (file_hash, size, chunks) = hash_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let chunk_hashes: Vec<[u8; 32]> =
+            data.chunks(CHUNK_SIZE).map(crypto::sha256).collect();
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(chunks, 2);
+        assert_eq!(file_hash, crypto::file_hash(&chunk_hashes));
     }
 }

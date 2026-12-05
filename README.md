@@ -118,7 +118,7 @@ syncku [FOLDER] [COMMAND] [OPTIONS]
 Commands
   init       create syncku.json and a machine tag, then exit
   status     show config, identity and state, then exit
-  repair     re-publish every file once and exit
+  verify     check files against the last synced state using hashes
   new-tag    generate a new machine tag, then exit
 
 Options
@@ -211,8 +211,9 @@ Only metadata leaves a machine until another machine asks for the content:
    file, verifies the whole-file hash, and renames it into place.
 
 No machine-to-machine connection is needed: announcements, requests and
-chunks all travel as signed events through the relay. `syncku repair` is the
-explicit way to re-publish file content without a request.
+chunks all travel as signed events through the relay. `syncku verify` hashes
+the folder against the last synced state to report changed, missing or new
+files.
 
 ### Conflict resolution
 

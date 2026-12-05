@@ -52,9 +52,9 @@ enum Command {
         #[arg(value_name = "FOLDER")]
         folder: Option<PathBuf>,
     },
-    /// Re-publish every file once
-    Repair {
-        /// Folder to repair (defaults to the current directory)
+    /// Check files against the last synced state using hashes
+    Verify {
+        /// Folder to verify (defaults to the current directory)
         #[arg(value_name = "FOLDER")]
         folder: Option<PathBuf>,
     },
@@ -79,7 +79,7 @@ fn main() -> Result<()> {
             let folder = match &command {
                 Command::Init { folder }
                 | Command::Status { folder }
-                | Command::Repair { folder }
+                | Command::Verify { folder }
                 | Command::NewTag { folder } => folder.clone(),
             };
             (Some(command), folder)
@@ -100,8 +100,8 @@ fn main() -> Result<()> {
             println!("new machine tag: {}", machine.tag);
             Ok(())
         }
-        Some(Command::Repair { .. }) => run_sync(folder, true),
-        None => run_sync(folder, false),
+        Some(Command::Verify { .. }) => sync::verify_folder(&folder),
+        None => run_sync(folder),
     }
 }
 
@@ -153,7 +153,7 @@ fn init(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_sync(folder: PathBuf, repair: bool) -> Result<()> {
+fn run_sync(folder: PathBuf) -> Result<()> {
     if !folder.exists() {
         bail!("folder does not exist: {}", folder.display());
     }
@@ -175,6 +175,6 @@ fn run_sync(folder: PathBuf, repair: bool) -> Result<()> {
     } else {
         Duration::from_secs(idle_secs)
     };
-    let mut ctx = SyncCtx::new(folder, config, machine, idle_timeout, repair)?;
+    let mut ctx = SyncCtx::new(folder, config, machine, idle_timeout)?;
     ctx.run()
 }
