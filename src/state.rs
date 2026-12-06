@@ -26,6 +26,9 @@ pub struct State {
     /// Remote deletes whose local file could not be removed yet.
     #[serde(default)]
     pub pending_file_deletes: HashMap<String, PendingDelete>,
+    /// Files whose pieces are still being seeded in batches.
+    #[serde(default)]
+    pub pending_seeds: HashMap<String, PendingSeed>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -95,6 +98,19 @@ pub struct PendingFile {
 pub struct PendingDelete {
     pub size: u64,
     pub mtime_ns: i64,
+}
+
+/// A local file whose pieces are being uploaded in batches.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct PendingSeed {
+    pub hash: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub total: u32,
+    pub chunk_size: u64,
+    pub next_index: u32,
+    pub manifest_blob: String,
+    pub manifest_len: u32,
 }
 
 impl State {
