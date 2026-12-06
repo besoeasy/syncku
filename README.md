@@ -17,15 +17,20 @@ central storage of your files.
 
 ## Why syncku?
 
-- **Low RAM** – streaming chunking, small event pages, one file at a time.
-- **End-to-end encrypted** – every chunk is AES-256-GCM encrypted before it
-  leaves the machine. The relay only sees ciphertext.
-- **Uncensorable transport** – plain HTTP(S) to a Rabta relay; any Rabta node
-  works, including your own.
+- **Built for censored networks** – plain outgoing HTTP(S) to any Rabta relay.
+  No inbound port, no discovery server to block, no DHT to poison, no account
+  to shut down. If you can reach the relay, you can sync.
+- **Nothing that identifies your machines** – no public device ID. Each machine
+  is a random tag, and event metadata is encrypted end to end, so the relay
+  sees opaque hashes instead of paths, sizes or machine identities.
+- **One binary, one command** – a single Rust binary with a CLI and a JSON
+  file. No GUI, no database, no daemon stack.
+- **Low RAM** – streaming chunks and small event pages, one file at a time;
+  memory follows one chunk, not the size of the folder.
 - **Self-healing** – missing chunks are detected, re-requested, and re-published
   by any online peer.
-- **Multi-machine** – all machines share one keypair per folder and identify
-  themselves with random per-machine tags.
+- **Multi-machine** – all machines share one keypair per folder;
+  `syncku new-tag` rotates a machine's identity.
 
 At a glance:
 
@@ -38,6 +43,28 @@ At a glance:
 | Open ports | none |
 | Encryption | AES-256-GCM, chunks sized to the relay blob limit |
 | Accounts | none |
+| Interface | CLI only, no GUI |
+| Binary | one Rust executable |
+
+## Where Syncthing leaves gaps
+
+Syncthing is excellent software and we borrow its ideas. What we change is the
+default posture: it puts you in touch with infrastructure you did not choose,
+hands out a persistent device ID, and carries a GUI and a database that small
+machines pay for.
+
+| | Syncthing (defaults) | syncku |
+| --- | --- | --- |
+| Central services | Global discovery **on** (device ID and ports announced every 30 min); public relays **on** | None - only the relay URL from `syncku.json` |
+| Identity | Persistent device ID shared with discovery and relays; a device ID can be resolved to an IP | Random 128-bit machine tags; no directory maps them to anything |
+| Metadata | Discovery and relays learn device IDs, addresses and traffic volume | Paths, sizes, mtimes and tags are end-to-end encrypted |
+| Interface | Web GUI daemon listening on a local port | One CLI binary, no listening port |
+| Footprint | Go daemon plus a database; commonly hundreds of MB on large folders | Rust binary, no database or GUI; a few MB idle, one chunk at a time |
+| Setup | Install, open the GUI, exchange device IDs, add folders | Copy one small JSON file, run `syncku <folder>` |
+| Restrictive networks | Needs a direct connection or a relay; discovery can be blocked | Anything that can reach the relay over HTTP works |
+
+Turn Syncthing's discovery and relaying off and wire it by hand and you get
+closer - that is roughly the configuration syncku ships as its only mode.
 
 ## Install
 
