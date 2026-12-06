@@ -34,15 +34,18 @@ const MAX_PAGES: u32 = 100_000;
 // starting short (the relay and the peer each need a round trip) and capped.
 const REPAIR_BASE: i64 = 30;
 const REPAIR_MAX: i64 = 600;
-// While a download has chunks in hand, re-ask this often so the blob keeps
-// being re-claimed before its short TTL runs out.
+// While a download has chunks in hand, re-ask this often so a stalled peer
+// gets nudged and fresh announcements stay visible.
 const REPAIR_ACTIVE: i64 = 30;
-// Chunk announcements and repair requests only need to outlive one transfer.
-// The relay is lossy transport: anything gone is asked for again, so keeping
-// data around longer would only bloat it for everyone.
-const DATA_TTL: i64 = 100;
+// Chunk announcements and repair requests live long enough for a large
+// transfer to complete. The relay is lossy transport and anything gone is
+// asked for again, but a too-short TTL makes big files impossible because
+// early chunks expire before later ones are even published.
+const DATA_TTL: i64 = 3600;
 // Keep watching a file's chunk announcements this long after the last one.
-const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
+// Must be generous: uploading a single large chunk over a slow link can
+// take minutes, and we should not give up while the peer is still serving.
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(300);
 // Wait this long after a file's last modification before announcing it, so
 // half-written files are not synced mid-write.
 const SETTLE_SECS: i64 = 100;
