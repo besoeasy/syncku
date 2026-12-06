@@ -40,6 +40,9 @@ const REPAIR_ACTIVE: i64 = 30;
 // asked for again, but a too-short TTL makes big files impossible because
 // early chunks expire before later ones are even published.
 const DATA_TTL: i64 = 3600;
+// Bound work per cycle so huge files don't block pulls/repairs.
+const SEED_BATCH: u32 = 8;
+const DOWNLOAD_BATCH: u32 = 8;
 // Wait this long after a file's last modification before announcing it, so
 // half-written files are not synced mid-write.
 const SETTLE_SECS: i64 = 100;
@@ -248,6 +251,10 @@ impl SyncCtx {
             match self.pull() {
                 Ok(changed) => activity |= changed,
                 Err(e) => warn!("pull failed: {:#}", e),
+            }
+            match self.seed_pending() {
+                Ok(changed) => activity |= changed,
+                Err(e) => warn!("seed failed: {:#}", e),
             }
             if let Err(e) = self.maybe_publish_manifest(activity) {
                 warn!("manifest publish failed: {:#}", e);
@@ -626,14 +633,17 @@ impl SyncCtx {
             return Ok(false);
         }
 
-        // Build manifest and seed pieces (torrent-like): upload each blob, announce piece.
+        // Build manifest (encrypt chunks to compute blob hashes, no upload yet).
         let mut file = File::open(path)?;
         let mut buf = vec![0u8; self.chunk_size];
         let mut pieces: Vec<Piece> = Vec::with_capacity(total as usize);
         for index in 0..total {
             let n = read_chunk(&mut file, &mut buf)?;
-            let piece = self.publish_piece_from_plaintext(rel, &fh_hex, size, mtime, index, total, &buf[..n], self.chunk_size as u32)?;
-            pieces.push(piece);
+            let chunk_hash = hex::encode(crypto::sha256(&buf[..n]));
+            let encrypted = crypto::encrypt_chunk(&self.signing.to_bytes(), &buf[..n], chunk_hash.as_bytes())?;
+            let body = crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
+            let blob_hash = hex::encode(crypto::sha256(&body));
+            pieces.push(Piece { i: index, ch: chunk_hash, bh: blob_hash, z: n as u32 });
         }
         let manifest = PieceManifest { v: 3, fh: fh_hex.clone(), fs: size, cs: self.chunk_size as u32, n: total, pieces };
         let manifest_bytes = serde_json::to_vec(&manifest)?;
@@ -645,10 +655,22 @@ impl SyncCtx {
             self.rabta.put_blob(&manifest_body)?;
         }
 
+        // Publish file event first so receivers can start pulling by manifest.
         let data = event::file_data(&self.machine.tag, rel, &fh_hex, size, mtime, total, self.chunk_size as u32, &manifest_blob_hash, manifest_bytes.len() as u32);
         let labels = event::file_labels(&self.machine.tag, &fh_hex);
         let envelope = event::make_envelope(&self.signing, &self.config.owner(), data, labels, vec![manifest_blob_hash.clone()], self.ttl)?;
         self.rabta.publish(&envelope)?;
+
+        // Seed first batch now; remainder continues in background cycles.
+        let seeded = self.seed_pieces(rel, path, &fh_hex, size, mtime, total, 0, SEED_BATCH)?;
+        if seeded < total {
+            self.state.pending_seeds.insert(rel.to_string(), crate::state::PendingSeed {
+                hash: fh_hex.clone(), size, mtime, total, chunk_size: self.chunk_size as u64,
+                next_index: seeded, manifest_blob: manifest_blob_hash.clone(), manifest_len: manifest_bytes.len() as u32,
+            });
+        } else {
+            self.state.pending_seeds.remove(rel);
+        }
 
         self.state.files.insert(rel.to_string(), FileState { size, mtime, mtime_ns, hash: fh_hex, tag: self.machine.tag.clone(), chunk_size: self.chunk_size as u64, manifest_blob: manifest_blob_hash.clone(), manifest_len: manifest_bytes.len() as u32 });
         self.state.tombstones.remove(rel);
@@ -657,10 +679,64 @@ impl SyncCtx {
             let partial = State::partial_dir(&self.folder).join(format!("{}.part", pending.hash));
             let _ = fs::remove_file(partial);
         }
-        info!("published {} ({} bytes, {} pieces)", rel, size, total);
+        info!("published {} ({} bytes, {} pieces, seeded {}/{})", rel, size, total, seeded.min(total), total);
         Ok(true)
     }
 
+
+    /// Upload/announce a batch of pieces starting at `start`. Returns next index.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_pieces(
+        &mut self,
+        rel: &str,
+        path: &Path,
+        fh_hex: &str,
+        size: u64,
+        mtime: i64,
+        total: u32,
+        start: u32,
+        max_count: u32,
+    ) -> Result<u32> {
+        if start >= total { return Ok(total); }
+        let chunk_size = self.chunk_size;
+        let mut file = File::open(path)?;
+        let mut buf = vec![0u8; chunk_size];
+        let end = total.min(start.saturating_add(max_count));
+        for index in start..end {
+            file.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
+            let n = read_chunk(&mut file, &mut buf)?;
+            self.publish_piece_from_plaintext(rel, fh_hex, size, mtime, index, total, &buf[..n], chunk_size as u32)?;
+        }
+        Ok(end)
+    }
+
+    fn seed_pending(&mut self) -> Result<bool> {
+        let mut pending: Vec<(String, crate::state::PendingSeed)> = self
+            .state.pending_seeds.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut changed = false;
+        for (rel, p) in pending {
+            let local = self.local_path(&rel);
+            if !local.is_file() { self.state.pending_seeds.remove(&rel); continue; }
+            let meta = match fs::metadata(&local) { Ok(m) => m, Err(_) => continue };
+            let (fh, size, _chunks) = hash_file(&local, p.chunk_size as usize)?;
+            let fh_hex = hex::encode(fh);
+            if fh_hex != p.hash || mtime_of(&meta) != p.mtime || meta.len() != p.size {
+                self.state.pending_seeds.remove(&rel); // file changed; new scan will republish
+                continue;
+            }
+            let next = self.seed_pieces(&rel, &local, &p.hash, p.size, p.mtime, p.total, p.next_index, SEED_BATCH)?;
+            if next >= p.total {
+                info!("finished seeding {} ({} pieces)", rel, p.total);
+                self.state.pending_seeds.remove(&rel);
+            } else if let Some(entry) = self.state.pending_seeds.get_mut(&rel) {
+                entry.next_index = next;
+            }
+            changed = true;
+            let _ = size;
+        }
+        Ok(changed)
+    }
 
     fn publish_piece_from_plaintext(
         &mut self,
@@ -1087,9 +1163,12 @@ impl SyncCtx {
         }
 
         let mut missing_blob = false;
+        let mut attempted: u32 = 0;
         for piece in &manifest.pieces {
             let index = piece.i;
             if index >= total || received.get(index as usize).copied().unwrap_or(true) { continue; }
+            if attempted >= DOWNLOAD_BATCH { break; }
+            attempted += 1;
             let blob_path = State::partial_dir(&self.folder).join(format!("{}.blob", piece.bh));
             match self.rabta.get_blob_to(&piece.bh, &blob_path) {
                 Ok(()) => {}
