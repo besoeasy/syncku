@@ -30,8 +30,12 @@ const CHUNK_PERCENT: u64 = 80;
 const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 64 * 1024 * 1024;
 const MAX_PAGES: u32 = 100_000;
-// Ask online peers to re-publish missing chunks at most this often.
-const REPAIR_INTERVAL: i64 = 600;
+// Ask online peers to re-publish missing chunks with exponential backoff,
+// starting short (the relay and the peer each need a round trip) and capped.
+const REPAIR_BASE: i64 = 30;
+const REPAIR_MAX: i64 = 600;
+// Keep watching a file's chunk announcements this long after the last one.
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
 // Wait this long after a file's last modification before announcing it, so
 // half-written files are not synced mid-write.
 const SETTLE_SECS: i64 = 100;
@@ -894,7 +898,7 @@ impl SyncCtx {
             }
             let chunk_size = effective_chunk_size(p.chunk_size) as usize;
             let now = util::now_secs();
-            if now - p.last_repair_at >= REPAIR_INTERVAL {
+            if now - p.last_repair_at >= repair_interval(p.repair_attempts) {
                 let have: HashSet<u32> = p.have.iter().copied().collect();
                 let missing: Vec<u32> =
                     (0..p.total).filter(|index| !have.contains(index)).collect();
@@ -909,6 +913,7 @@ impl SyncCtx {
                         warn!("repair request failed: {:#}", e);
                     } else if let Some(entry) = self.state.pending.get_mut(&path) {
                         entry.last_repair_at = now;
+                        entry.repair_attempts = entry.repair_attempts.saturating_add(1);
                     }
                 }
             }
@@ -1047,6 +1052,8 @@ impl SyncCtx {
                             last_repair_at: 0,
                             target: None,
                             chunk_size: chunk_size as u64,
+                            last_seen_at: 0,
+                            repair_attempts: 0,
                         },
                     );
                     return Ok(());
@@ -1116,6 +1123,8 @@ impl SyncCtx {
                         last_repair_at: 0,
                         target: None,
                         chunk_size: chunk_size as u64,
+                        last_seen_at: 0,
+                        repair_attempts: 0,
                     },
                 );
                 Ok(())
@@ -1144,6 +1153,19 @@ impl SyncCtx {
             .pending
             .get(path)
             .and_then(|entry| entry.target.clone());
+        // Only look at announcements newer than the last ones handled.
+        let mut since = self
+            .state
+            .pending
+            .get(path)
+            .map(|entry| entry.last_seen_at)
+            .unwrap_or(0);
+        let old_attempts = self
+            .state
+            .pending
+            .get(path)
+            .map(|entry| entry.repair_attempts)
+            .unwrap_or(0);
         let partial_path =
             State::partial_dir(&self.folder).join(format!("{}.part", file_hash));
         util::ensure_parent(&partial_path)?;
@@ -1169,6 +1191,7 @@ impl SyncCtx {
                 }
             }
         }
+        let entry_received = received_count;
         let bar = transfer_bar("downloading", path, size);
         if resuming {
             bar.set_position(
@@ -1182,17 +1205,27 @@ impl SyncCtx {
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut pages = 0u32;
+        // The peer uploads chunks one at a time, so keep watching for new
+        // announcements instead of giving up after one listing. Stop once
+        // nothing new has arrived for DOWNLOAD_IDLE.
+        let mut last_progress = Instant::now();
 
         loop {
             pages += 1;
             if pages > MAX_PAGES {
                 bail!("chunk pagination did not terminate");
             }
+            let before = received_count;
+            let mut poll_seen = since;
             let (events, next) =
                 self.rabta
-                    .list_page(0, CHUNK_PAGE, Some(&label), cursor.as_deref())?;
+                    .list_page(since, CHUNK_PAGE, Some(&label), cursor.as_deref())?;
 
             for envelope in events {
+                let created = event::event_created_at(&envelope);
+                if created > poll_seen {
+                    poll_seen = created;
+                }
                 if let Err(e) = event::verify_envelope(&envelope, &self.verifying) {
                     debug!("skipping invalid chunk event: {:#}", e);
                     continue;
@@ -1280,15 +1313,31 @@ impl SyncCtx {
                 break;
             }
 
-            match next {
-                Some(c) => {
-                    if !seen_cursors.insert(c.clone()) {
-                        bail!("chunk pagination loop detected");
-                    }
-                    cursor = Some(c);
+            if let Some(c) = next {
+                if !seen_cursors.insert(c.clone()) {
+                    bail!("chunk pagination loop detected");
                 }
-                None => break,
+                cursor = Some(c);
+                continue;
             }
+
+            since = poll_seen;
+            if let Some(entry) = self.state.pending.get_mut(path) {
+                entry.last_seen_at = since;
+            }
+            cursor = None;
+            seen_cursors.clear();
+            if received_count > before {
+                last_progress = Instant::now();
+                continue;
+            }
+            // Nothing received yet: don't hold the cycle waiting for a peer
+            // that may be offline. Once a transfer is under way, keep watching
+            // for the next chunk it uploads.
+            if received_count == 0 || last_progress.elapsed() >= DOWNLOAD_IDLE {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(5));
         }
 
         partial.flush()?;
@@ -1339,6 +1388,12 @@ impl SyncCtx {
             } else {
                 util::now_secs()
             };
+            // New chunks arrived: ask again soon if the rest is still missing.
+            let repair_attempts = if received_count > entry_received {
+                0
+            } else {
+                old_attempts
+            };
             self.state.pending.insert(
                 path.to_string(),
                 PendingFile {
@@ -1351,6 +1406,8 @@ impl SyncCtx {
                     last_repair_at,
                     target: None,
                     chunk_size: chunk_size as u64,
+                    last_seen_at: since,
+                    repair_attempts,
                 },
             );
             return Ok(false);
@@ -1671,6 +1728,8 @@ impl SyncCtx {
                             last_repair_at: 0,
                             target: Some(claim.from),
                             chunk_size,
+                            last_seen_at: 0,
+                            repair_attempts: 0,
                         },
                     );
                     changed = true;
@@ -2003,9 +2062,19 @@ fn prune_blob_partials(folder: &Path, now: i64, retention: i64) -> Result<()> {
 /// Most of the relay's blob limit (with sane bounds): large enough to cut
 /// round trips, small enough that the container and event overhead always
 /// fit. The saturating multiply keeps absurd relay values from overflowing
-/// before the clamp.
+/// before the clamp, and the floor never exceeds what the relay accepts.
 fn chunk_size_for(blob_max: u64) -> usize {
-    (blob_max.saturating_mul(CHUNK_PERCENT) / 100).clamp(MIN_CHUNK as u64, MAX_CHUNK as u64) as usize
+    let usable = blob_max.saturating_sub(64).max(1);
+    let target = (blob_max.saturating_mul(CHUNK_PERCENT) / 100).min(usable);
+    target.clamp((MIN_CHUNK as u64).min(usable), MAX_CHUNK as u64) as usize
+}
+
+/// How long to wait before re-sending a repair request, doubling each time
+/// it goes unanswered: 30 s, 60 s, 2 min, 4 min, then every 10 min.
+fn repair_interval(attempts: u32) -> i64 {
+    REPAIR_BASE
+        .saturating_mul(1i64 << attempts.min(5))
+        .min(REPAIR_MAX)
 }
 
 /// Stored chunk sizes of 0 come from versions that used a fixed 64 KB.
@@ -2389,6 +2458,15 @@ mod tests {
     }
 
     #[test]
+    fn repair_backoff_grows_and_caps() {
+        assert_eq!(repair_interval(0), REPAIR_BASE);
+        assert_eq!(repair_interval(1), REPAIR_BASE * 2);
+        assert_eq!(repair_interval(3), REPAIR_BASE * 8);
+        assert_eq!(repair_interval(5), REPAIR_MAX);
+        assert_eq!(repair_interval(99), REPAIR_MAX);
+    }
+
+    #[test]
     fn stored_chunk_size_zero_means_the_old_64kb() {
         assert_eq!(effective_chunk_size(0), DEFAULT_CHUNK_SIZE as u64);
         assert_eq!(effective_chunk_size(1234), 1234);
@@ -2398,7 +2476,9 @@ mod tests {
     fn chunk_size_is_most_of_the_relay_blob_limit() {
         assert_eq!(chunk_size_for(23_383_166), 18_706_532);
         assert_eq!(chunk_size_for(100_000), 80_000);
-        assert_eq!(chunk_size_for(60_000), MIN_CHUNK);
+        // Below the minimum chunk the relay's cap wins.
+        assert_eq!(chunk_size_for(60_000), 59_936);
+        assert_eq!(chunk_size_for(10_485), 10_421);
         assert_eq!(chunk_size_for(u64::MAX), MAX_CHUNK);
     }
 

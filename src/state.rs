@@ -68,6 +68,12 @@ pub struct PendingFile {
     /// Chunk size of the version being downloaded (0 = the old fixed 64 KB).
     #[serde(default)]
     pub chunk_size: u64,
+    /// Newest chunk announcement already looked at for this file.
+    #[serde(default)]
+    pub last_seen_at: i64,
+    /// Repair requests sent without new chunks arriving, for backoff.
+    #[serde(default)]
+    pub repair_attempts: u32,
 }
 
 /// A file whose delete event arrived but that could not be removed locally.
