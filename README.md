@@ -186,8 +186,14 @@ without needing a second keypair.
 
 Files are split into chunks sized to **half of the relay's per-blob limit**
 (`blobs.max_single_bytes` from `/api/v1/node`, about 11 MB on rabta.space),
-clamped to 64 KB - 64 MB. The limit is read from the relay at startup, because
-the relay clamps its `STORAGE` to free disk at boot and the value can change.
+clamped to 64 KB - 64 MB. The limit is read from the relay at startup and again
+whenever the relay refuses a blob as too large, because the relay clamps its
+`STORAGE` to free disk at boot and the value can change.
+
+Every file version carries the chunk size it was hashed with (file events,
+repair requests and manifest entries), and each machine stores it per file.
+Files chunked under an older limit keep syncing, and a scan re-chunks a file
+only when its chunks no longer fit in one blob.
 
 Each chunk is encrypted with AES-256-GCM:
 
@@ -388,7 +394,7 @@ sudo systemctl enable --now syncku@/home/me/notes.service
 | Symptom | Fix |
 | --- | --- |
 | `another syncku instance is already running` | Stop the other process or remove a stale `.syncku/lock`. |
-| `relay rejected blob: HTTP 413` | The blob exceeded the relay's limit (its `STORAGE` probably shrank after startup); restart syncku so it re-reads the limit. |
+| `relay rejected blob: HTTP 413` | The relay shrank below this file's chunk size. syncku re-reads the limit and re-chunks the file on the next scan; older versions of the file expire on their own. |
 | Files never arrive | Ensure at least one peer with the data is online and clocks are close. |
 | `relay battery mode is ...` | The relay is under pressure; writes may be refused until its battery recovers. |
 | New machine joins much later | Keep an existing machine running so it can answer repair requests. |

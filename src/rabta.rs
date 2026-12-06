@@ -16,6 +16,21 @@ pub struct Limits {
     pub blob_max: u64,
 }
 
+/// The relay refused a blob as too large. The caller should re-read the
+/// relay's limits and re-chunk instead of retrying the same bytes.
+#[derive(Debug)]
+pub struct BlobTooLarge {
+    pub detail: String,
+}
+
+impl std::fmt::Display for BlobTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "relay refused the blob as too large: {}", self.detail)
+    }
+}
+
+impl std::error::Error for BlobTooLarge {}
+
 /// Read the blob limit out of a `/api/v1/node` response. The relay documents a
 /// blob as at most 0.1% of `STORAGE`, so fall back to that when the explicit
 /// field is missing.
@@ -141,6 +156,9 @@ impl Rabta {
                     }
                     let text = resp.into_string().unwrap_or_default();
                     last = format!("HTTP {} {}", status, text);
+                    if status == 413 {
+                        return Err(anyhow::Error::new(BlobTooLarge { detail: last }));
+                    }
                     if !retryable_status(status) || attempt == ATTEMPTS {
                         break;
                     }
@@ -148,6 +166,9 @@ impl Rabta {
                 Err(ureq::Error::Status(code, resp)) => {
                     let text = resp.into_string().unwrap_or_default();
                     last = format!("HTTP {} {}", code, text);
+                    if code == 413 {
+                        return Err(anyhow::Error::new(BlobTooLarge { detail: last }));
+                    }
                     if !retryable_status(code) || attempt == ATTEMPTS {
                         break;
                     }

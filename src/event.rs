@@ -190,9 +190,10 @@ pub fn file_data(
     file_size: u64,
     mtime: i64,
     total: u32,
+    chunk_size: u32,
 ) -> Value {
     json!({
-        "v": 1,
+        "v": 2,
         "k": "f",
         "t": tag,
         "p": path,
@@ -200,6 +201,7 @@ pub fn file_data(
         "fs": file_size,
         "m": mtime,
         "n": total,
+        "cs": chunk_size,
     })
 }
 
@@ -219,14 +221,16 @@ pub fn repair_data(
     file_hash: &str,
     missing: &[u32],
     target: Option<&str>,
+    chunk_size: u32,
 ) -> Value {
     let mut data = json!({
-        "v": 1,
+        "v": 2,
         "k": "r",
         "t": tag,
         "p": path,
         "fh": file_hash,
         "miss": missing,
+        "cs": chunk_size,
     });
     if let Some(target) = target {
         data["to"] = json!(target);

@@ -93,6 +93,7 @@ struct Claim {
     size: u64,
     mtime: i64,
     tag: String,
+    chunk_size: u64,
     /// Machine whose manifest made the claim, used to address repairs.
     from: String,
 }
@@ -244,6 +245,28 @@ impl SyncCtx {
         Ok(())
     }
 
+    /// Re-read the relay's blob limit after it refused a blob. The next scan
+    /// re-chunks files whose chunks no longer fit.
+    fn refresh_chunk_size(&mut self) {
+        match self.rabta.node() {
+            Ok(node) => {
+                let blob_max = rabta::parse_limits(&node).blob_max;
+                let new = chunk_size_for(blob_max);
+                if new != self.chunk_size {
+                    warn!(
+                        "relay blob limit is {} B; chunk size {} -> {}",
+                        blob_max, self.chunk_size, new
+                    );
+                    self.chunk_size = new;
+                    self.state.chunk_size = new as u64;
+                } else {
+                    debug!("relay blob limit unchanged at {} B", blob_max);
+                }
+            }
+            Err(e) => warn!("could not re-read relay limits: {:#}", e),
+        }
+    }
+
     fn local_path(&self, rel: &str) -> PathBuf {
         self.folder.join(util::decode_rel_path(rel))
     }
@@ -351,7 +374,12 @@ impl SyncCtx {
             let mtime_ns = mtime_ns_of(&meta);
             seen_files.insert(rel_str.clone());
             if let Some(existing) = self.state.files.get(&rel_str) {
-                if existing.size == size && existing.mtime_ns == mtime_ns {
+                // Re-chunk when the relay shrank and this file's chunks may no
+                // longer fit in a blob.
+                if existing.size == size
+                    && existing.mtime_ns == mtime_ns
+                    && existing.chunk_size <= self.chunk_size as u64
+                {
                     continue;
                 }
             }
@@ -512,8 +540,16 @@ impl SyncCtx {
         file_hash: &str,
         missing: &[u32],
         target: Option<&str>,
+        chunk_size: u32,
     ) -> Result<()> {
-        let data = event::repair_data(&self.machine.tag, path, file_hash, missing, target);
+        let data = event::repair_data(
+            &self.machine.tag,
+            path,
+            file_hash,
+            missing,
+            target,
+            chunk_size,
+        );
         let labels = event::repair_labels(&self.machine.tag, file_hash);
         let envelope = event::make_envelope(
             &self.signing,
@@ -577,6 +613,7 @@ impl SyncCtx {
             size,
             mtime,
             total,
+            self.chunk_size as u32,
         );
         let labels = event::file_labels(&self.machine.tag, &fh_hex);
         let envelope = event::make_envelope(
@@ -597,6 +634,7 @@ impl SyncCtx {
                 mtime_ns,
                 hash: fh_hex,
                 tag: self.machine.tag.clone(),
+                chunk_size: self.chunk_size as u64,
             },
         );
         self.state.tombstones.remove(rel);
@@ -623,6 +661,7 @@ impl SyncCtx {
         total: u32,
         plaintext: &[u8],
         ttl: i64,
+        chunk_size: u32,
     ) -> Result<()> {
         let chunk_hash = hex::encode(crypto::sha256(plaintext));
         let encrypted = crypto::encrypt_chunk(
@@ -632,7 +671,17 @@ impl SyncCtx {
         )?;
         let body =
             crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
-        let blob_hash = self.rabta.put_blob(&body)?;
+        let blob_hash = match self.rabta.put_blob(&body) {
+            Ok(hash) => hash,
+            Err(e) => {
+                // The relay shrank since startup: re-read its limit so the
+                // next scan re-chunks what no longer fits.
+                if e.downcast_ref::<rabta::BlobTooLarge>().is_some() {
+                    self.refresh_chunk_size();
+                }
+                return Err(e);
+            }
+        };
         let data = event::chunk_data(
             &self.machine.tag,
             rel,
@@ -642,7 +691,7 @@ impl SyncCtx {
             index,
             total,
             &chunk_hash,
-            self.chunk_size as u32,
+            chunk_size,
             plaintext.len() as u32,
         );
         let labels = event::chunk_labels(&self.machine.tag, &chunk_hash, fh_hex);
@@ -658,6 +707,7 @@ impl SyncCtx {
     }
 
     /// Serve a peer's request: publish only the chunks it is missing.
+    #[allow(clippy::too_many_arguments)]
     fn serve_chunks(
         &mut self,
         rel: &str,
@@ -666,11 +716,12 @@ impl SyncCtx {
         size: u64,
         mtime: i64,
         requested: &[u32],
+        chunk_size: usize,
     ) -> Result<()> {
         let total = if size == 0 {
             0
         } else {
-            size.div_ceil(self.chunk_size as u64) as u32
+            size.div_ceil(chunk_size as u64) as u32
         };
         let wanted = wanted_chunks(requested, total);
         if wanted.is_empty() {
@@ -678,17 +729,25 @@ impl SyncCtx {
         }
         let ttl = self.ttl;
         let mut file = File::open(path)?;
-        let mut buf = vec![0u8; self.chunk_size];
+        let mut buf = vec![0u8; chunk_size];
         let mut served = 0u32;
         for index in wanted {
-            file.seek(SeekFrom::Start(
-                index as u64 * self.chunk_size as u64,
-            ))?;
+            file.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
             let n = read_chunk(&mut file, &mut buf)?;
             if n == 0 {
                 break;
             }
-            self.publish_chunk(rel, fh_hex, size, mtime, index, total, &buf[..n], ttl)?;
+            self.publish_chunk(
+                rel,
+                fh_hex,
+                size,
+                mtime,
+                index,
+                total,
+                &buf[..n],
+                ttl,
+                chunk_size as u32,
+            )?;
             served += 1;
         }
         info!("served {} chunk(s) of {} for peer", served, rel);
@@ -827,15 +886,20 @@ impl SyncCtx {
                 let _ = fs::remove_file(partial);
                 continue;
             }
+            let chunk_size = effective_chunk_size(p.chunk_size) as usize;
             let now = util::now_secs();
             if now - p.last_repair_at >= REPAIR_INTERVAL {
                 let have: HashSet<u32> = p.have.iter().copied().collect();
                 let missing: Vec<u32> =
                     (0..p.total).filter(|index| !have.contains(index)).collect();
                 if !missing.is_empty() {
-                    if let Err(e) =
-                        self.publish_repair(&path, &p.hash, &missing, p.target.as_deref())
-                    {
+                    if let Err(e) = self.publish_repair(
+                        &path,
+                        &p.hash,
+                        &missing,
+                        p.target.as_deref(),
+                        chunk_size as u32,
+                    ) {
                         warn!("repair request failed: {:#}", e);
                     } else if let Some(entry) = self.state.pending.get_mut(&path) {
                         entry.last_repair_at = now;
@@ -843,7 +907,7 @@ impl SyncCtx {
                 }
             }
             match self.download_file(
-                &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag,
+                &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag, chunk_size,
             ) {
                 Ok(true) => changed = true,
                 Ok(false) => {}
@@ -883,9 +947,9 @@ impl SyncCtx {
     }
 
     fn pending_is_stale(&self, path: &str, p: &PendingFile) -> bool {
-        // The relay's blob limit moved, so this download was chunked with a
-        // size we no longer use and its offsets cannot be trusted.
-        if p.total != p.size.div_ceil(self.chunk_size as u64) as u32 {
+        // The chunk count must match the chunk size this download was made
+        // with, or the offsets in the partial file cannot be trusted.
+        if p.total != p.size.div_ceil(effective_chunk_size(p.chunk_size)) as u32 {
             return true;
         }
         if let Some(tombstone) = self.state.tombstones.get(path) {
@@ -938,11 +1002,14 @@ impl SyncCtx {
             .get("n")
             .and_then(|v| v.as_u64())
             .context("file event missing chunk count")? as u32;
+        // Old events were chunked at the fixed 64 KB.
+        let chunk_size =
+            effective_chunk_size(data.get("cs").and_then(|v| v.as_u64()).unwrap_or(0)) as usize;
 
         let expected = if size == 0 {
             0
         } else {
-            size.div_ceil(self.chunk_size as u64) as u32
+            size.div_ceil(chunk_size as u64) as u32
         };
         if total != expected {
             bail!("file event has inconsistent chunk count");
@@ -973,6 +1040,7 @@ impl SyncCtx {
                             tag: tag.to_string(),
                             last_repair_at: 0,
                             target: None,
+                            chunk_size: chunk_size as u64,
                         },
                     );
                     return Ok(());
@@ -1002,7 +1070,7 @@ impl SyncCtx {
         if total == 0 {
             util::ensure_parent(&local_path)?;
             if local_path.is_file()
-                && !self.preserve_local_conflict(path, &local_path, file_hash)?
+                && !self.preserve_local_conflict(path, &local_path, file_hash, chunk_size)?
             {
                 trash::trash_file(&self.folder, path, &local_path)?;
             }
@@ -1017,6 +1085,7 @@ impl SyncCtx {
                     mtime_ns: mtime_ns_of(&meta),
                     hash: file_hash.to_string(),
                     tag: tag.to_string(),
+                    chunk_size: chunk_size as u64,
                 },
             );
             self.state.tombstones.remove(path);
@@ -1025,7 +1094,7 @@ impl SyncCtx {
             return Ok(());
         }
 
-        match self.download_file(path, file_hash, size, mtime, total, &[], tag) {
+        match self.download_file(path, file_hash, size, mtime, total, &[], tag, chunk_size) {
             Ok(_) => Ok(()),
             Err(e) => {
                 warn!("download {} failed: {:#}", path, e);
@@ -1040,6 +1109,7 @@ impl SyncCtx {
                         tag: tag.to_string(),
                         last_repair_at: 0,
                         target: None,
+                        chunk_size: chunk_size as u64,
                     },
                 );
                 Ok(())
@@ -1057,11 +1127,11 @@ impl SyncCtx {
         total: u32,
         have: &[u32],
         tag: &str,
+        chunk_size: usize,
     ) -> Result<bool> {
         if !safe_event_path(path) {
             bail!("unsafe path in pending download: {}", path);
         }
-        let chunk_size = self.chunk_size;
         let was_pending = self.state.pending.contains_key(path);
         let target = self
             .state
@@ -1232,7 +1302,13 @@ impl SyncCtx {
                 total
             );
             if !was_pending {
-                if let Err(e) = self.publish_repair(path, file_hash, &missing, target.as_deref()) {
+                if let Err(e) = self.publish_repair(
+                    path,
+                    file_hash,
+                    &missing,
+                    target.as_deref(),
+                    chunk_size as u32,
+                ) {
                     warn!("repair request failed: {:#}", e);
                 }
             }
@@ -1262,6 +1338,7 @@ impl SyncCtx {
                     tag: tag.to_string(),
                     last_repair_at,
                     target: None,
+                    chunk_size: chunk_size as u64,
                 },
             );
             return Ok(false);
@@ -1284,7 +1361,7 @@ impl SyncCtx {
             if final_path.is_dir() {
                 fs::remove_dir(&final_path)
                     .with_context(|| format!("replace directory {}", final_path.display()))?;
-            } else if !self.preserve_local_conflict(path, &final_path, file_hash)? {
+            } else if !self.preserve_local_conflict(path, &final_path, file_hash, chunk_size)? {
                 trash::trash_file(&self.folder, path, &final_path)?;
             }
         }
@@ -1298,6 +1375,7 @@ impl SyncCtx {
                 mtime_ns: mtime_ns_of(&meta),
                 hash: file_hash.to_string(),
                 tag: tag.to_string(),
+                chunk_size: chunk_size as u64,
             },
         );
         self.state.tombstones.remove(path);
@@ -1315,6 +1393,7 @@ impl SyncCtx {
         path: &str,
         local: &Path,
         incoming_hash: &str,
+        chunk_size: usize,
     ) -> Result<bool> {
         let meta = fs::metadata(local)?;
         let existing = self.state.files.get(path);
@@ -1323,7 +1402,7 @@ impl SyncCtx {
                 return Ok(false);
             }
         }
-        let (hash, _, _) = hash_file(local, self.chunk_size)?;
+        let (hash, _, _) = hash_file(local, chunk_size)?;
         let local_hash = hex::encode(hash);
         if local_hash == incoming_hash {
             return Ok(false);
@@ -1526,6 +1605,7 @@ impl SyncCtx {
                     size: entry.size,
                     mtime: entry.mtime,
                     tag: entry.tag.clone(),
+                    chunk_size: entry.chunk_size,
                     from: tag.clone(),
                 };
                 match claims.get(&entry.path) {
@@ -1561,10 +1641,11 @@ impl SyncCtx {
                     {
                         continue;
                     }
+                    let chunk_size = effective_chunk_size(claim.chunk_size);
                     let total = if claim.size == 0 {
                         0
                     } else {
-                        claim.size.div_ceil(self.chunk_size as u64) as u32
+                        claim.size.div_ceil(chunk_size) as u32
                     };
                     self.state.pending.insert(
                         path,
@@ -1577,6 +1658,7 @@ impl SyncCtx {
                             tag: claim.tag,
                             last_repair_at: 0,
                             target: Some(claim.from),
+                            chunk_size,
                         },
                     );
                     changed = true;
@@ -1735,11 +1817,17 @@ impl SyncCtx {
             .get("fh")
             .and_then(|v| v.as_str())
             .context("repair event missing hash")?;
-        let known_hash = match self.state.files.get(path) {
-            Some(existing) => existing.hash.clone(),
+        let chunk_size =
+            effective_chunk_size(data.get("cs").and_then(Value::as_u64).unwrap_or(0)) as usize;
+        let known = match self.state.files.get(path) {
+            Some(existing) => (
+                existing.hash.clone(),
+                effective_chunk_size(existing.chunk_size),
+            ),
             None => return Ok(()),
         };
-        if known_hash != file_hash {
+        // Only serve a version we hold and chunked the same way.
+        if known.0 != file_hash || known.1 != chunk_size as u64 {
             return Ok(());
         }
         let local_path = self.local_path(path);
@@ -1760,7 +1848,15 @@ impl SyncCtx {
         let size = meta.len();
         let mtime = mtime_of(&meta);
         info!("peer requested {} chunk(s) of {}", requested.len(), path);
-        self.serve_chunks(path, &local_path, file_hash, size, mtime, &requested)
+        self.serve_chunks(
+            path,
+            &local_path,
+            file_hash,
+            size,
+            mtime,
+            &requested,
+            chunk_size,
+        )
     }
 
     fn process_dir_event(&mut self, data: &Value, tag: &str) -> Result<()> {
@@ -1871,6 +1967,15 @@ impl SyncCtx {
 /// trips, small enough that the container and event overhead always fit.
 fn chunk_size_for(blob_max: u64) -> usize {
     (blob_max / 2).clamp(MIN_CHUNK as u64, MAX_CHUNK as u64) as usize
+}
+
+/// Stored chunk sizes of 0 come from versions that used a fixed 64 KB.
+fn effective_chunk_size(stored: u64) -> u64 {
+    if stored == 0 {
+        DEFAULT_CHUNK_SIZE as u64
+    } else {
+        stored
+    }
 }
 
 /// A file is settled once it has been quiet for SETTLE_SECS. A future mtime
@@ -2089,9 +2194,8 @@ fn verify_file_hash(path: &Path, expected: &str, total: u32, chunk_size: usize) 
 /// Reports files that are new, changed/corrupted, or missing on disk.
 pub fn verify_folder(folder: &Path) -> Result<()> {
     let state = State::load(folder)?;
-    // Hash with the chunk size the state was written with, so unchanged
-    // files still match even if the relay's limit moved since.
-    let chunk_size = if state.chunk_size == 0 {
+    // Chunk sizes are per file now; this covers files with no state entry.
+    let fallback_chunk = if state.chunk_size == 0 {
         DEFAULT_CHUNK_SIZE
     } else {
         state.chunk_size as usize
@@ -2151,6 +2255,12 @@ pub fn verify_folder(folder: &Path) -> Result<()> {
         }
         let rel_str = util::encode_rel_path(rel);
         seen.insert(rel_str.clone());
+        // Each file remembers the chunk size its stored hash was made with.
+        let chunk_size = state
+            .files
+            .get(&rel_str)
+            .map(|existing| effective_chunk_size(existing.chunk_size) as usize)
+            .unwrap_or(fallback_chunk);
         let (file_hash, _, _) = match hash_file(path, chunk_size) {
             Ok(hashed) => hashed,
             Err(e) => {
@@ -2240,6 +2350,12 @@ mod tests {
     }
 
     #[test]
+    fn stored_chunk_size_zero_means_the_old_64kb() {
+        assert_eq!(effective_chunk_size(0), DEFAULT_CHUNK_SIZE as u64);
+        assert_eq!(effective_chunk_size(1234), 1234);
+    }
+
+    #[test]
     fn chunk_size_is_half_the_relay_blob_limit() {
         assert_eq!(chunk_size_for(23_383_166), 11_691_583);
         assert_eq!(chunk_size_for(100_000), MIN_CHUNK);
@@ -2290,6 +2406,7 @@ mod tests {
             size: 1,
             mtime: 10,
             tag: "a".to_string(),
+            chunk_size: DEFAULT_CHUNK_SIZE as u64,
             from: "x".to_string(),
         };
         let newer = Claim {

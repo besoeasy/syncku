@@ -21,6 +21,8 @@ pub struct Entry {
     pub size: u64,
     pub mtime: i64,
     pub tag: String,
+    /// Chunk size the file hash was computed with.
+    pub chunk_size: u64,
 }
 
 /// One page of a machine's state manifest.
@@ -132,6 +134,11 @@ pub fn local_entries(state: &State, machine: &str) -> Vec<Entry> {
             } else {
                 file.tag.clone()
             },
+            chunk_size: if file.chunk_size == 0 {
+                crate::util::DEFAULT_CHUNK_SIZE as u64
+            } else {
+                file.chunk_size
+            },
         });
     }
     for (path, tomb) in &state.tombstones {
@@ -142,6 +149,7 @@ pub fn local_entries(state: &State, machine: &str) -> Vec<Entry> {
             size: 0,
             mtime: tomb.mtime,
             tag: tomb.tag.clone(),
+            chunk_size: 0,
         });
     }
     entries.sort_by(|a, b| {
@@ -166,6 +174,7 @@ pub fn root(entries: &[Entry]) -> String {
         hasher.update(entry.mtime.to_le_bytes());
         hasher.update(entry.tag.as_bytes());
         hasher.update([0]);
+        hasher.update(entry.chunk_size.to_le_bytes());
     }
     hex::encode(hasher.finalize())
 }
@@ -181,6 +190,7 @@ fn entry_value(entry: &Entry) -> Value {
         entry.size,
         entry.mtime,
         entry.tag,
+        entry.chunk_size,
     ])
 }
 
@@ -276,7 +286,8 @@ pub fn parse_page(data: &Value) -> Result<Option<Page>> {
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let parts = item.as_array().context("manifest entry is not an array")?;
-        if parts.len() != 6 {
+        // Old manifests have six fields; the chunk size was a fixed 64 KB.
+        if parts.len() != 6 && parts.len() != 7 {
             bail!("manifest entry has the wrong shape");
         }
         let path = parts[0].as_str().context("manifest path")?.to_string();
@@ -295,6 +306,10 @@ pub fn parse_page(data: &Value) -> Result<Option<Page>> {
             size: parts[3].as_u64().unwrap_or(0),
             mtime: parts[4].as_i64().unwrap_or(0),
             tag: parts[5].as_str().unwrap_or_default().to_string(),
+            chunk_size: parts
+                .get(6)
+                .and_then(Value::as_u64)
+                .unwrap_or(crate::util::DEFAULT_CHUNK_SIZE as u64),
         });
     }
     Ok(Some(Page {
@@ -321,6 +336,7 @@ mod tests {
             size: 10,
             mtime,
             tag: tag.to_string(),
+            chunk_size: crate::util::DEFAULT_CHUNK_SIZE as u64,
         }
     }
 
@@ -335,6 +351,7 @@ mod tests {
                     mtime_ns: 0,
                     hash: "bb".to_string(),
                     tag: "t1".to_string(),
+                    chunk_size: 0,
                 },
             )]),
             tombstones: HashMap::from([(
@@ -372,6 +389,7 @@ mod tests {
                 size: 12_345,
                 mtime: 1_700_000_000,
                 tag: "0123456789abcdef0123456789abcdef".to_string(),
+                chunk_size: 64 * 1024,
             })
             .collect();
         let budget = crate::event::MAX_EVENT_BYTES - 30_000;
@@ -472,5 +490,23 @@ mod tests {
         assert_eq!(page.entries.len(), 2);
         assert_eq!(page.entries[1].path, "b/c.txt");
         assert_eq!(page.entries[1].kind, Kind::Tombstone);
+        assert_eq!(
+            page.entries[0].chunk_size,
+            crate::util::DEFAULT_CHUNK_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn old_six_field_entries_still_parse() {
+        let data = serde_json::json!({
+            "v": 1, "k": "s", "t": "tag", "g": 1, "i": 0, "n": 1, "c": 1, "r": "root",
+            "e": [["a.txt", "f", "aa", 10, 5, "t1"]],
+        });
+        let page = parse_page(&data).unwrap().unwrap();
+        assert_eq!(page.entries[0].path, "a.txt");
+        assert_eq!(
+            page.entries[0].chunk_size,
+            crate::util::DEFAULT_CHUNK_SIZE as u64
+        );
     }
 }

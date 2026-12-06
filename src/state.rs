@@ -38,6 +38,9 @@ pub struct FileState {
     /// Machine tag of the version's author, used for conflict ordering.
     #[serde(default)]
     pub tag: String,
+    /// Chunk size this hash was computed with (0 = the old fixed 64 KB).
+    #[serde(default)]
+    pub chunk_size: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -62,6 +65,9 @@ pub struct PendingFile {
     /// Machine the repair request should be addressed to, if known.
     #[serde(default)]
     pub target: Option<String>,
+    /// Chunk size of the version being downloaded (0 = the old fixed 64 KB).
+    #[serde(default)]
+    pub chunk_size: u64,
 }
 
 /// A file whose delete event arrived but that could not be removed locally.
