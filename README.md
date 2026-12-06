@@ -207,6 +207,10 @@ hash in the envelope's `blobs` array (so the relay keeps the blob as long as the
 event lives), plus path, file hash, size, mtime, chunk index/count and chunk
 hash in `data`. Events never carry file bytes, so they stay around 1 KB.
 
+Blob downloads resume from the last received byte using HTTP `Range`, so a
+dropped connection does not restart a multi-megabyte chunk. Abandoned partial
+downloads are pruned from `.syncku/partial/` after an hour.
+
 A separate file event announces the finished file and its chunk count. File
 events, delete events, directory events, and repair requests all carry the
 `meta` label, so pulling metadata does not download chunk payloads.

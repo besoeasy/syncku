@@ -1,7 +1,9 @@
 use anyhow::{bail, Result};
 use log::debug;
 use serde_json::Value;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 pub const COLLECTION: &str = "syncku/v1";
@@ -189,37 +191,90 @@ impl Rabta {
         bail!("relay rejected blob ({} bytes): {}", body.len(), last)
     }
 
-    pub fn get_blob(&self, hash: &str) -> Result<Vec<u8>> {
+    /// Download one blob into `path`, continuing from whatever is already
+    /// there. The relay supports `Range`, so an interrupted transfer keeps
+    /// its bytes instead of starting over.
+    pub fn get_blob_to(&self, hash: &str, path: &Path) -> Result<()> {
         let url = format!("{}/api/v1/blobs/{}", self.base, hash);
         let mut last = String::new();
         for attempt in 1..=ATTEMPTS {
-            match self.blob_agent.get(&url).call() {
-                Ok(resp) => {
-                    let mut body = Vec::new();
-                    resp.into_reader().read_to_end(&mut body)?;
-                    return Ok(body);
+            match self.fetch_blob_into(&url, path) {
+                Ok(()) => return Ok(()),
+                Err(FetchError::Fatal(detail)) => {
+                    bail!("relay blob {} unavailable: {}", hash, detail)
                 }
-                Err(ureq::Error::Status(code, resp)) => {
-                    let text = resp.into_string().unwrap_or_default();
-                    last = format!("HTTP {} {}", code, text);
-                    if !retryable_status(code) || attempt == ATTEMPTS {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    last = e.to_string();
-                    if attempt == ATTEMPTS {
-                        break;
+                Err(FetchError::Retry(detail)) => {
+                    last = detail;
+                    debug!(
+                        "blob download attempt {}/{} failed: {}; retrying",
+                        attempt, ATTEMPTS, last
+                    );
+                    if attempt < ATTEMPTS {
+                        std::thread::sleep(Duration::from_secs(attempt as u64));
                     }
                 }
             }
-            debug!(
-                "blob download attempt {}/{} failed: {}; retrying",
-                attempt, ATTEMPTS, last
-            );
-            std::thread::sleep(Duration::from_secs(attempt as u64));
         }
         bail!("relay blob {} unavailable: {}", hash, last)
+    }
+
+    /// One fetch attempt, appending to `path` from its current length.
+    fn fetch_blob_into(&self, url: &str, path: &Path) -> std::result::Result<(), FetchError> {
+        let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let mut request = self.blob_agent.get(url);
+        if existing > 0 {
+            request = request.set("range", &format!("bytes={}-", existing));
+        }
+        match request.call() {
+            Ok(resp) => {
+                let status = resp.status();
+                if status != 200 && status != 206 {
+                    return Err(FetchError::Retry(format!("HTTP {}", status)));
+                }
+                let start = if status == 200 { 0 } else { existing };
+                let expected = resp
+                    .header("content-length")
+                    .and_then(|value| value.parse::<u64>().ok());
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|e| FetchError::Retry(e.to_string()))?;
+                if start == 0 {
+                    file.set_len(0).map_err(|e| FetchError::Retry(e.to_string()))?;
+                }
+                let mut reader = resp.into_reader();
+                std::io::copy(&mut reader, &mut file).map_err(|e| FetchError::Retry(e.to_string()))?;
+                file.flush().map_err(|e| FetchError::Retry(e.to_string()))?;
+                if let Some(expected) = expected {
+                    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    if size != start + expected {
+                        // The connection closed early; the next attempt
+                        // resumes from what did arrive.
+                        return Err(FetchError::Retry(format!(
+                            "short body: {} of {} bytes",
+                            size - start,
+                            expected
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                // The file already holds the whole blob.
+                if code == 416 {
+                    return Ok(());
+                }
+                let detail = format!("HTTP {} {}", code, text);
+                if retryable_status(code) {
+                    Err(FetchError::Retry(detail))
+                } else {
+                    Err(FetchError::Fatal(detail))
+                }
+            }
+            Err(e) => Err(FetchError::Retry(e.to_string())),
+        }
     }
 
     pub fn list(
@@ -316,10 +371,70 @@ fn retryable_status(status: u16) -> bool {
     status == 429 || status >= 500
 }
 
+/// Why one blob fetch attempt failed.
+enum FetchError {
+    /// Worth another attempt: network trouble, a short body, 429 or 5xx.
+    Retry(String),
+    /// The relay said no; retrying cannot help.
+    Fatal(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn blob_download_resumes_after_a_short_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let body: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = body.clone();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let start = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                    .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok())
+                    .unwrap_or(0);
+                let rest = &served[start..];
+                let status = if start > 0 {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                };
+                let head = format!(
+                    "HTTP/1.1 {}\r\ncontent-length: {}\r\naccept-ranges: bytes\r\n\r\n",
+                    status,
+                    rest.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                if attempt == 0 {
+                    // Send half and drop the connection.
+                    stream.write_all(&rest[..rest.len() / 2]).unwrap();
+                    stream.flush().unwrap();
+                } else {
+                    stream.write_all(rest).unwrap();
+                }
+            }
+        });
+
+        let rabta = Rabta::new(&format!("http://{}", addr), "ed25519:aa");
+        let path = std::env::temp_dir().join(format!("syncku-blob-{}", rand::random::<u64>()));
+        // The first half arrived before the interruption.
+        std::fs::write(&path, &body[..body.len() / 2]).unwrap();
+        rabta.get_blob_to("hash", &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        let _ = std::fs::remove_file(&path);
+        server.join().unwrap();
+    }
 
     #[test]
     fn limits_prefer_the_reported_blob_max() {

@@ -205,6 +205,11 @@ impl SyncCtx {
             if let Err(e) = trash::prune(&self.folder, util::now_secs(), trash_ttl) {
                 debug!("trash prune failed: {:#}", e);
             }
+            if let Err(e) =
+                prune_blob_partials(&self.folder, util::now_secs(), event::DEFAULT_TTL)
+            {
+                debug!("blob partial prune failed: {:#}", e);
+            }
             let mut activity = false;
             match self.scan_and_publish() {
                 Ok(changed) => activity |= changed,
@@ -1228,7 +1233,13 @@ impl SyncCtx {
                     Some(h) => h,
                     None => continue,
                 };
-                let body = self.rabta.get_blob(blob_hash)?;
+                // Keep the bytes on disk so an interrupted download resumes
+                // with a Range request instead of starting over.
+                let blob_path =
+                    State::partial_dir(&self.folder).join(format!("{}.blob", blob_hash));
+                self.rabta.get_blob_to(blob_hash, &blob_path)?;
+                let body = fs::read(&blob_path)?;
+                let _ = fs::remove_file(&blob_path);
                 let (salt, nonce, ciphertext) =
                     match crypto::unwrap_container(&body, plaintext_len) {
                         Ok(parts) => parts,
@@ -1961,6 +1972,31 @@ impl SyncCtx {
         );
         Ok(())
     }
+}
+
+/// Drop abandoned blob downloads so the partial folder stays bounded.
+fn prune_blob_partials(folder: &Path, now: i64, retention: i64) -> Result<()> {
+    let dir = State::partial_dir(folder);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("blob") {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now - modified > retention {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
 }
 
 /// Half the relay's blob limit (with sane bounds): large enough to cut round
