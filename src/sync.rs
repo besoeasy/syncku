@@ -22,11 +22,11 @@ use crate::trash;
 use crate::util::{self, DEFAULT_CHUNK_SIZE};
 
 const PULL_PAGE: u32 = 100;
-// Chunk size is 80% of what the relay accepts per blob, leaving room for the
-// container header and for the relay to clamp STORAGE between runs.
-const CHUNK_PERCENT: u64 = 80;
+const PIECE_PAGE: u32 = 100;
+// Event-only transfer: 64 KB plaintext chunks fit safely in 100 KB events.
+const FIXED_CHUNK: usize = 64 * 1024;
 const MIN_CHUNK: usize = 64 * 1024;
-const MAX_CHUNK: usize = 64 * 1024 * 1024;
+const MAX_CHUNK: usize = 64 * 1024;
 const MAX_PAGES: u32 = 100_000;
 // Ask online peers to re-publish missing chunks with exponential backoff,
 // starting short (the relay and the peer each need a round trip) and capped.
@@ -61,23 +61,6 @@ const TOMBSTONE_RETENTION: i64 = 30 * 24 * 3600;
 const TRANSFER_TEMPLATE: &str =
     "{spinner:.green} {msg} [{bar:28.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})";
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct Piece {
-    i: u32,
-    ch: String,
-    bh: String,
-    z: u32,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct PieceManifest {
-    v: u32,
-    fh: String,
-    fs: u64,
-    cs: u32,
-    n: u32,
-    pieces: Vec<Piece>,
-}
 
 
 pub struct SyncCtx {
@@ -160,44 +143,8 @@ impl SyncCtx {
         if let Ok(health) = rabta.health() {
             info!("relay health: {}", health);
         }
-        // Every event lives for one hour. The relay prices writes, not TTL
-        // hours, so adapting the TTL to battery pressure bought nothing.
         let ttl = event::DEFAULT_TTL;
-        // Chunk size follows the relay's per-blob limit, read once at startup.
-        let mut chunk_size = DEFAULT_CHUNK_SIZE;
-        match rabta.node() {
-            Ok(node) => {
-                let limits = rabta::parse_limits(&node);
-                chunk_size = chunk_size_for(limits.blob_max);
-                info!(
-                    "relay blob limit {} B -> chunk size {} B",
-                    limits.blob_max, chunk_size
-                );
-                let mode = node
-                    .pointer("/peers/local_battery/mode")
-                    .and_then(|v| v.as_str());
-                if let Some(mode) = mode {
-                    if mode != "readwrite" {
-                        warn!("relay battery mode is {}; publishes may be limited", mode);
-                    }
-                }
-                let remaining = node
-                    .pointer("/peers/local_battery/remaining")
-                    .and_then(|v| v.as_f64());
-                let max = node
-                    .pointer("/peers/local_battery/max")
-                    .and_then(|v| v.as_f64());
-                if let (Some(remaining), Some(max)) = (remaining, max) {
-                    if max > 0.0 && remaining / max < 0.75 {
-                        debug!("relay battery low: {}/{}", remaining, max);
-                    }
-                }
-            }
-            Err(e) => warn!(
-                "relay node info unavailable, using {} byte chunks: {:#}",
-                chunk_size, e
-            ),
-        }
+        let chunk_size = FIXED_CHUNK;
         state.chunk_size = chunk_size as u64;
         let ignore = util::IgnoreRules::load(&folder)?;
         Ok(Self {
@@ -633,46 +580,22 @@ impl SyncCtx {
             return Ok(false);
         }
 
-        // Build manifest (encrypt chunks to compute blob hashes, no upload yet).
-        let mut file = File::open(path)?;
-        let mut buf = vec![0u8; self.chunk_size];
-        let mut pieces: Vec<Piece> = Vec::with_capacity(total as usize);
-        for index in 0..total {
-            let n = read_chunk(&mut file, &mut buf)?;
-            let chunk_hash = hex::encode(crypto::sha256(&buf[..n]));
-            let encrypted = crypto::encrypt_chunk(&self.signing.to_bytes(), &buf[..n], chunk_hash.as_bytes())?;
-            let body = crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
-            let blob_hash = hex::encode(crypto::sha256(&body));
-            pieces.push(Piece { i: index, ch: chunk_hash, bh: blob_hash, z: n as u32 });
-        }
-        let manifest = PieceManifest { v: 3, fh: fh_hex.clone(), fs: size, cs: self.chunk_size as u32, n: total, pieces };
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        let manifest_aad = format!("manifest:{}", fh_hex);
-        let enc = crypto::encrypt_chunk(&self.signing.to_bytes(), &manifest_bytes, manifest_aad.as_bytes())?;
-        let manifest_body = crypto::wrap_container(&enc.salt, &enc.nonce, &enc.ciphertext);
-        let manifest_blob_hash = hex::encode(crypto::sha256(&manifest_body));
-        if !self.rabta.blob_exists(&manifest_blob_hash) {
-            self.rabta.put_blob(&manifest_body)?;
-        }
-
-        // Publish file event first so receivers can start pulling by manifest.
-        let data = event::file_data(&self.machine.tag, rel, &fh_hex, size, mtime, total, self.chunk_size as u32, &manifest_blob_hash, manifest_bytes.len() as u32);
+        let data = event::file_data(&self.machine.tag, rel, &fh_hex, size, mtime, total, self.chunk_size as u32);
         let labels = event::file_labels(&self.machine.tag, &fh_hex);
-        let envelope = event::make_envelope(&self.signing, &self.config.owner(), data, labels, vec![manifest_blob_hash.clone()], self.ttl)?;
+        let envelope = event::make_envelope(&self.signing, &self.config.owner(), data, labels, vec![], self.ttl)?;
         self.rabta.publish(&envelope)?;
 
-        // Seed first batch now; remainder continues in background cycles.
         let seeded = self.seed_pieces(rel, path, &fh_hex, size, mtime, total, 0, SEED_BATCH)?;
         if seeded < total {
             self.state.pending_seeds.insert(rel.to_string(), crate::state::PendingSeed {
                 hash: fh_hex.clone(), size, mtime, total, chunk_size: self.chunk_size as u64,
-                next_index: seeded, manifest_blob: manifest_blob_hash.clone(), manifest_len: manifest_bytes.len() as u32,
+                next_index: seeded, manifest_blob: String::new(), manifest_len: 0,
             });
         } else {
             self.state.pending_seeds.remove(rel);
         }
 
-        self.state.files.insert(rel.to_string(), FileState { size, mtime, mtime_ns, hash: fh_hex, tag: self.machine.tag.clone(), chunk_size: self.chunk_size as u64, manifest_blob: manifest_blob_hash.clone(), manifest_len: manifest_bytes.len() as u32 });
+        self.state.files.insert(rel.to_string(), FileState { size, mtime, mtime_ns, hash: fh_hex, tag: self.machine.tag.clone(), chunk_size: self.chunk_size as u64, manifest_blob: String::new(), manifest_len: 0 });
         self.state.tombstones.remove(rel);
         self.state.pending_file_deletes.remove(rel);
         if let Some(pending) = self.state.pending.remove(rel) {
@@ -683,16 +606,15 @@ impl SyncCtx {
         Ok(true)
     }
 
-
-    /// Upload/announce a batch of pieces starting at `start`. Returns next index.
+    /// Publish a batch of piece events starting at `start`. Returns next index.
     #[allow(clippy::too_many_arguments)]
     fn seed_pieces(
         &mut self,
-        rel: &str,
+        _rel: &str,
         path: &Path,
         fh_hex: &str,
-        size: u64,
-        mtime: i64,
+        _size: u64,
+        _mtime: i64,
         total: u32,
         start: u32,
         max_count: u32,
@@ -705,7 +627,12 @@ impl SyncCtx {
         for index in start..end {
             file.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
             let n = read_chunk(&mut file, &mut buf)?;
-            self.publish_piece_from_plaintext(rel, fh_hex, size, mtime, index, total, &buf[..n], chunk_size as u32)?;
+            let chunk_hash = crypto::sha256(&buf[..n]);
+            let payload = event::encode_piece_payload(index, total, n as u32, &chunk_hash, &buf[..n]);
+            let sealed = crypto::encrypt_bytes(&self.signing.to_bytes(), &payload)?;
+            let labels = event::piece_labels(&self.machine.tag, fh_hex, index, total);
+            let envelope = event::make_envelope_raw_data(&self.signing, &self.config.owner(), sealed, labels, self.ttl)?;
+            self.rabta.publish(&envelope)?;
         }
         Ok(end)
     }
@@ -719,10 +646,10 @@ impl SyncCtx {
             let local = self.local_path(&rel);
             if !local.is_file() { self.state.pending_seeds.remove(&rel); continue; }
             let meta = match fs::metadata(&local) { Ok(m) => m, Err(_) => continue };
-            let (fh, size, _chunks) = hash_file(&local, p.chunk_size as usize)?;
+            let (fh, _size, _chunks) = hash_file(&local, p.chunk_size as usize)?;
             let fh_hex = hex::encode(fh);
             if fh_hex != p.hash || mtime_of(&meta) != p.mtime || meta.len() != p.size {
-                self.state.pending_seeds.remove(&rel); // file changed; new scan will republish
+                self.state.pending_seeds.remove(&rel);
                 continue;
             }
             let next = self.seed_pieces(&rel, &local, &p.hash, p.size, p.mtime, p.total, p.next_index, SEED_BATCH)?;
@@ -733,67 +660,23 @@ impl SyncCtx {
                 entry.next_index = next;
             }
             changed = true;
-            let _ = size;
         }
         Ok(changed)
     }
 
-    fn publish_piece_from_plaintext(
-        &mut self,
-        rel: &str,
-        fh_hex: &str,
-        size: u64,
-        mtime: i64,
-        index: u32,
-        total: u32,
-        plaintext: &[u8],
-        chunk_size: u32,
-    ) -> Result<Piece> {
-        let chunk_hash = hex::encode(crypto::sha256(plaintext));
-        let encrypted = crypto::encrypt_chunk(&self.signing.to_bytes(), plaintext, chunk_hash.as_bytes())?;
-        let body = crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
-        let blob_hash = hex::encode(crypto::sha256(&body));
-        if !self.rabta.blob_exists(&blob_hash) {
-            if let Err(e) = self.rabta.put_blob(&body) {
-                if e.downcast_ref::<rabta::BlobTooLarge>().is_some() {
-                    self.refresh_chunk_size();
-                }
-                return Err(e);
-            }
-        } else {
-            debug!("blob {} already on relay, re-announcing", blob_hash);
-        }
-        let data = event::piece_data(
-            &self.machine.tag,
-            rel,
-            fh_hex,
-            size,
-            mtime,
-            index,
-            total,
-            &chunk_hash,
-            &blob_hash,
-            chunk_size,
-            plaintext.len() as u32,
-        );
-        let labels = event::piece_labels(&self.machine.tag, fh_hex, index, &blob_hash);
-        let envelope = event::make_envelope(&self.signing, &self.config.owner(), data, labels, vec![blob_hash.clone()], DATA_TTL)?;
-        self.rabta.publish(&envelope)?;
-        Ok(Piece { i: index, ch: chunk_hash, bh: blob_hash, z: plaintext.len() as u32 })
-    }
-
-    /// Serve requested pieces by index (repair response).
     #[allow(clippy::too_many_arguments)]
     fn serve_pieces(
         &mut self,
         rel: &str,
         path: &Path,
         fh_hex: &str,
-        size: u64,
-        mtime: i64,
+        _size: u64,
+        _mtime: i64,
         requested: &[u32],
         chunk_size: usize,
     ) -> Result<()> {
+        let meta = fs::metadata(path)?;
+        let size = meta.len();
         let total = if size == 0 { 0 } else { size.div_ceil(chunk_size as u64) as u32 };
         let wanted = wanted_chunks(requested, total);
         if wanted.is_empty() { return Ok(()); }
@@ -804,7 +687,12 @@ impl SyncCtx {
             file.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
             let n = read_chunk(&mut file, &mut buf)?;
             if n == 0 { break; }
-            self.publish_piece_from_plaintext(rel, fh_hex, size, mtime, index, total, &buf[..n], chunk_size as u32)?;
+            let chunk_hash = crypto::sha256(&buf[..n]);
+            let payload = event::encode_piece_payload(index, total, n as u32, &chunk_hash, &buf[..n]);
+            let sealed = crypto::encrypt_bytes(&self.signing.to_bytes(), &payload)?;
+            let labels = event::piece_labels(&self.machine.tag, fh_hex, index, total);
+            let envelope = event::make_envelope_raw_data(&self.signing, &self.config.owner(), sealed, labels, self.ttl)?;
+            self.rabta.publish(&envelope)?;
             served += 1;
         }
         info!("served {} piece(s) of {} for peer", served, rel);
@@ -947,7 +835,7 @@ impl SyncCtx {
             // Download attempts are driven by per-piece backoff inside download_file();
             // repair requests are emitted there only for blobs that are actually missing.
             match self.download_file(
-                &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag, chunk_size, &p.manifest_blob, p.manifest_len,
+                &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag, chunk_size,
             ) {
                 Ok(true) => changed = true,
                 Ok(false) => {}
@@ -1024,8 +912,6 @@ impl SyncCtx {
         let mtime = data.get("m").and_then(|v| v.as_i64()).context("file event missing mtime")?;
         let total = data.get("n").and_then(|v| v.as_u64()).context("file event missing chunk count")? as u32;
         let chunk_size = effective_chunk_size(data.get("cs").and_then(|v| v.as_u64()).unwrap_or(0)) as usize;
-        let manifest_blob = data.get("mb").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let manifest_len = data.get("ml").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let expected = if size == 0 { 0 } else { size.div_ceil(chunk_size as u64) as u32 };
         if total != expected { bail!("file event has inconsistent chunk count"); }
 
@@ -1038,7 +924,7 @@ impl SyncCtx {
         if local_path.exists() {
             if local_path.is_dir() {
                 if fs::remove_dir(&local_path).is_err() {
-                    self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob: manifest_blob.clone(), manifest_len, piece_backoff: std::collections::HashMap::new() });
+                    self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob: String::new(), manifest_len: 0, piece_backoff: std::collections::HashMap::new() });
                     return Ok(());
                 }
             } else {
@@ -1068,37 +954,14 @@ impl SyncCtx {
             return Ok(());
         }
 
-        match self.download_file(path, file_hash, size, mtime, total, &[], tag, chunk_size, &manifest_blob, manifest_len) {
+        match self.download_file(path, file_hash, size, mtime, total, &[], tag, chunk_size) {
             Ok(_) => Ok(()),
             Err(e) => {
                 warn!("download {} failed: {:#}", path, e);
-                self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob, manifest_len, piece_backoff: std::collections::HashMap::new() });
+                self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob: String::new(), manifest_len: 0, piece_backoff: std::collections::HashMap::new() });
                 Ok(())
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn load_manifest(&self, file_hash: &str, manifest_blob: &str, manifest_len: u32) -> Result<PieceManifest> {
-        if manifest_blob.is_empty() {
-            bail!("file event missing manifest blob hash for {}", file_hash);
-        }
-        let cache = State::partial_dir(&self.folder).join(format!("{}.manifest.json", file_hash));
-        if let Ok(raw) = fs::read(&cache) {
-            if let Ok(m) = serde_json::from_slice::<PieceManifest>(&raw) { return Ok(m); }
-        }
-        let blob_path = State::partial_dir(&self.folder).join(format!("{}.blob", manifest_blob));
-        self.rabta.get_blob_to(manifest_blob, &blob_path)?;
-        let body = fs::read(&blob_path)?;
-        let _ = fs::remove_file(&blob_path);
-        let (salt, nonce, ciphertext) = crypto::unwrap_container(&body, manifest_len as usize)?;
-        let manifest_bytes = crypto::decrypt_chunk(&self.signing.to_bytes(), &salt, &nonce, format!("manifest:{}", file_hash).as_bytes(), &ciphertext)?;
-        let manifest: PieceManifest = serde_json::from_slice(&manifest_bytes)?;
-        if manifest.fh != file_hash {
-            bail!("manifest file hash mismatch");
-        }
-        let _ = fs::write(&cache, serde_json::to_vec(&manifest)?);
-        Ok(manifest)
     }
 
     fn download_file(
@@ -1111,14 +974,11 @@ impl SyncCtx {
         have: &[u32],
         tag: &str,
         chunk_size: usize,
-        manifest_blob: &str,
-        manifest_len: u32,
     ) -> Result<bool> {
         if !safe_event_path(path) { bail!("unsafe path in pending download: {}", path); }
         let target = self.state.pending.get(path).and_then(|entry| entry.target.clone());
         let old_attempts = self.state.pending.get(path).map(|entry| entry.repair_attempts).unwrap_or(0);
 
-        let manifest = self.load_manifest(file_hash, manifest_blob, manifest_len)?;
         let partial_path = State::partial_dir(&self.folder).join(format!("{}.part", file_hash));
         util::ensure_parent(&partial_path)?;
         let resuming = partial_path.exists();
@@ -1138,49 +998,62 @@ impl SyncCtx {
             bar.set_position(have.iter().map(|&index| chunk_len(size, index, chunk_size)).sum());
         }
 
-        let mut missing_blob = false;
+        let mut missing_blob = false; // reused name: means missing pieces seen
         let mut attempted: u32 = 0;
         let mut backoff = self.state.pending.get(path).map(|p| p.piece_backoff.clone()).unwrap_or_default();
         let now = util::now_secs();
-        for piece in &manifest.pieces {
-            let index = piece.i;
-            if index >= total || received.get(index as usize).copied().unwrap_or(true) { continue; }
-            let key = index.to_string();
-            if let Some((_, next_retry_at)) = backoff.get(&key) {
-                if now < *next_retry_at { continue; }
-            }
-            if attempted >= DOWNLOAD_BATCH { break; }
-            attempted += 1;
-            let blob_path = State::partial_dir(&self.folder).join(format!("{}.blob", piece.bh));
-            match self.rabta.get_blob_to(&piece.bh, &blob_path) {
-                Ok(()) => {}
-                Err(e) if e.downcast_ref::<rabta::BlobGone>().is_some() => {
+
+        // List piece events by file hash label.
+        let label = format!("file:{}", file_hash);
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut pages = 0u32;
+        'outer: loop {
+            pages += 1;
+            if pages > MAX_PAGES { bail!("piece pagination did not terminate"); }
+            let (events, next) = self.rabta.list_page(0, PIECE_PAGE, Some(&label), cursor.as_deref())?;
+            for envelope in events {
+                if let Err(e) = event::verify_envelope(&envelope, &self.verifying) { debug!("skipping invalid piece event: {:#}", e); continue; }
+                // quick kind check from labels before decrypt
+                let is_piece = envelope.get("labels").and_then(|v| v.as_array()).map(|arr| arr.iter().any(|x| x.as_str() == Some("kind:piece"))).unwrap_or(false);
+                if !is_piece { continue; }
+                let payload_bytes = match event::event_bytes(&envelope, &self.signing) {
+                    Ok(b) => b,
+                    Err(e) => { debug!("skipping unreadable piece payload: {:#}", e); continue; }
+                };
+                let (index, _ptotal, plain_len, chunk_hash, chunk) = match event::decode_piece_payload(&payload_bytes) {
+                    Ok(v) => v,
+                    Err(e) => { debug!("bad piece payload: {:#}", e); continue; }
+                };
+                if index >= total || received.get(index as usize).copied().unwrap_or(true) { continue; }
+                let key = index.to_string();
+                if let Some((_, next_retry_at)) = backoff.get(&key) { if now < *next_retry_at { continue; } }
+                if attempted >= DOWNLOAD_BATCH { break 'outer; }
+                attempted += 1;
+                if chunk.len() != plain_len as usize {
+                    warn!("piece {} has wrong length for {}", index, path);
                     missing_blob = true;
-                    let attempts = backoff.get(&key).map(|(a, _)| *a).unwrap_or(0).saturating_add(1);
-                    let delay = (10i64.saturating_mul(1i64 << attempts.min(5))).min(REPAIR_MAX);
-                    backoff.insert(key.clone(), (attempts, now + delay));
-                    debug!("piece {} of {} missing on relay (attempt {}, retry in {}s)", index, path, attempts, delay);
                     continue;
                 }
-                Err(e) => return Err(e),
+                if crypto::sha256(&chunk) != chunk_hash {
+                    warn!("piece hash mismatch for {}:{}", file_hash, index);
+                    missing_blob = true;
+                    continue;
+                }
+                partial.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
+                partial.write_all(&chunk)?;
+                received[index as usize] = true;
+                received_count += 1;
+                bar.set_position(bar.position() + chunk.len() as u64);
+                backoff.remove(&key);
+                if received_count == total { break 'outer; }
             }
-            let body = fs::read(&blob_path)?;
-            let _ = fs::remove_file(&blob_path);
-            let (salt, nonce, ciphertext) = crypto::unwrap_container(&body, piece.z as usize)?;
-            let plaintext = crypto::decrypt_chunk(&self.signing.to_bytes(), &salt, &nonce, piece.ch.as_bytes(), &ciphertext)?;
-            if crypto::sha256_hex(&plaintext) != piece.ch {
-                warn!("piece hash mismatch for {}:{}", file_hash, index);
-                let attempts = backoff.get(&key).map(|(a, _)| *a).unwrap_or(0).saturating_add(1);
-                let delay = (10i64.saturating_mul(1i64 << attempts.min(5))).min(REPAIR_MAX);
-                backoff.insert(key.clone(), (attempts, now + delay));
-                continue;
+            if let Some(c) = next {
+                if !seen_cursors.insert(c.clone()) { bail!("piece pagination loop detected"); }
+                cursor = Some(c);
+            } else {
+                break;
             }
-            partial.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
-            partial.write_all(&plaintext)?;
-            received[index as usize] = true;
-            received_count += 1;
-            bar.set_position(bar.position() + plaintext.len() as u64);
-            backoff.remove(&key);
         }
 
         partial.flush()?;
@@ -1195,8 +1068,6 @@ impl SyncCtx {
             } else {
                 debug!("{}: waiting for {}/{} pieces ({} missing)", path, received_count, total, missing.len());
             }
-            // Request repair only when we actually saw missing blobs (not just batch pause),
-            // and respect the normal repair interval to avoid spamming.
             let now2 = util::now_secs();
             let last_repair_at_old = self.state.pending.get(path).map(|e| e.last_repair_at).unwrap_or(0);
             let interval = if received_count == 0 { repair_interval(old_attempts) } else { REPAIR_ACTIVE };
@@ -1212,9 +1083,7 @@ impl SyncCtx {
             self.state.pending.insert(path.to_string(), PendingFile {
                 hash: file_hash.to_string(), size, mtime, total, have, tag: tag.to_string(), last_repair_at,
                 target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts,
-                manifest_blob: manifest_blob.to_string(),
-                manifest_len,
-                piece_backoff: backoff,
+                manifest_blob: String::new(), manifest_len: 0, piece_backoff: backoff,
             });
             return Ok(false);
         }
@@ -1237,7 +1106,7 @@ impl SyncCtx {
         }
         fs::rename(&partial_path, &final_path)?;
         let meta = fs::metadata(&final_path)?;
-        self.state.files.insert(path.to_string(), FileState { size, mtime, mtime_ns: mtime_ns_of(&meta), hash: file_hash.to_string(), tag: tag.to_string(), chunk_size: chunk_size as u64, manifest_blob: manifest_blob.to_string(), manifest_len });
+        self.state.files.insert(path.to_string(), FileState { size, mtime, mtime_ns: mtime_ns_of(&meta), hash: file_hash.to_string(), tag: tag.to_string(), chunk_size: chunk_size as u64, manifest_blob: String::new(), manifest_len: 0 });
         self.state.tombstones.remove(path);
         self.state.pending.remove(path);
         self.state.pending_file_deletes.remove(path);
@@ -1245,9 +1114,6 @@ impl SyncCtx {
         Ok(true)
     }
 
-    /// Before a pulled version replaces a local file, keep the local copy if
-    /// it changed since the last sync and its content differs from the
-    /// incoming version. Returns true when a conflict copy was made.
     fn preserve_local_conflict(
         &self,
         path: &str,
@@ -1283,6 +1149,7 @@ impl SyncCtx {
         );
         Ok(true)
     }
+
 
     fn process_delete_event(&mut self, data: &Value, tag: &str) -> Result<()> {
         let path = data
@@ -1855,14 +1722,9 @@ fn prune_blob_partials(folder: &Path, now: i64, retention: i64) -> Result<()> {
     Ok(())
 }
 
-/// Most of the relay's blob limit (with sane bounds): large enough to cut
-/// round trips, small enough that the container and event overhead always
-/// fit. The saturating multiply keeps absurd relay values from overflowing
-/// before the clamp, and the floor never exceeds what the relay accepts.
-fn chunk_size_for(blob_max: u64) -> usize {
-    let usable = blob_max.saturating_sub(64).max(1);
-    let target = (blob_max.saturating_mul(CHUNK_PERCENT) / 100).min(usable);
-    target.clamp((MIN_CHUNK as u64).min(usable), MAX_CHUNK as u64) as usize
+/// Fixed 64 KB chunks: event-only transfer keeps payloads under 100 KB.
+fn chunk_size_for(_blob_max: u64) -> usize {
+    FIXED_CHUNK
 }
 
 /// How long to wait before re-sending a repair request, doubling each time
