@@ -184,8 +184,8 @@ without needing a second keypair.
 
 ### Files and chunks
 
-Files are split into chunks sized to **half of the relay's per-blob limit**
-(`blobs.max_single_bytes` from `/api/v1/node`, about 11 MB on rabta.space),
+Files are split into chunks sized to **80% of the relay's per-blob limit**
+(`blobs.max_single_bytes` from `/api/v1/node`, about 18 MB on rabta.space),
 clamped to 64 KB - 64 MB. The limit is read from the relay at startup and again
 whenever the relay refuses a blob as too large, because the relay clamps its
 `STORAGE` to free disk at boot and the value can change.

@@ -24,8 +24,9 @@ use crate::util::{self, DEFAULT_CHUNK_SIZE};
 const PULL_PAGE: u32 = 100;
 // Chunk events only carry metadata now, so a full page is cheap.
 const CHUNK_PAGE: u32 = 100;
-// Chunk size is half of what the relay accepts per blob, leaving room for the
+// Chunk size is 80% of what the relay accepts per blob, leaving room for the
 // container header and for the relay to clamp STORAGE between runs.
+const CHUNK_PERCENT: u64 = 80;
 const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 64 * 1024 * 1024;
 const MAX_PAGES: u32 = 100_000;
@@ -58,7 +59,7 @@ pub struct SyncCtx {
     pub signing: SigningKey,
     pub verifying: VerifyingKey,
     pub ttl: i64,
-    /// Bytes per chunk: half the relay's per-blob limit.
+    /// Bytes per chunk: 80% of the relay's per-blob limit.
     chunk_size: usize,
     pub idle_timeout: Duration,
     pub last_activity: Instant,
@@ -1999,10 +2000,12 @@ fn prune_blob_partials(folder: &Path, now: i64, retention: i64) -> Result<()> {
     Ok(())
 }
 
-/// Half the relay's blob limit (with sane bounds): large enough to cut round
-/// trips, small enough that the container and event overhead always fit.
+/// Most of the relay's blob limit (with sane bounds): large enough to cut
+/// round trips, small enough that the container and event overhead always
+/// fit. The saturating multiply keeps absurd relay values from overflowing
+/// before the clamp.
 fn chunk_size_for(blob_max: u64) -> usize {
-    (blob_max / 2).clamp(MIN_CHUNK as u64, MAX_CHUNK as u64) as usize
+    (blob_max.saturating_mul(CHUNK_PERCENT) / 100).clamp(MIN_CHUNK as u64, MAX_CHUNK as u64) as usize
 }
 
 /// Stored chunk sizes of 0 come from versions that used a fixed 64 KB.
@@ -2392,9 +2395,10 @@ mod tests {
     }
 
     #[test]
-    fn chunk_size_is_half_the_relay_blob_limit() {
-        assert_eq!(chunk_size_for(23_383_166), 11_691_583);
-        assert_eq!(chunk_size_for(100_000), MIN_CHUNK);
+    fn chunk_size_is_most_of_the_relay_blob_limit() {
+        assert_eq!(chunk_size_for(23_383_166), 18_706_532);
+        assert_eq!(chunk_size_for(100_000), 80_000);
+        assert_eq!(chunk_size_for(60_000), MIN_CHUNK);
         assert_eq!(chunk_size_for(u64::MAX), MAX_CHUNK);
     }
 
