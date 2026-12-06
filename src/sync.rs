@@ -34,6 +34,13 @@ const MAX_PAGES: u32 = 100_000;
 // starting short (the relay and the peer each need a round trip) and capped.
 const REPAIR_BASE: i64 = 30;
 const REPAIR_MAX: i64 = 600;
+// While a download has chunks in hand, re-ask this often so the blob keeps
+// being re-claimed before its short TTL runs out.
+const REPAIR_ACTIVE: i64 = 30;
+// Chunk announcements and repair requests only need to outlive one transfer.
+// The relay is lossy transport: anything gone is asked for again, so keeping
+// data around longer would only bloat it for everyone.
+const DATA_TTL: i64 = 100;
 // Keep watching a file's chunk announcements this long after the last one.
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
 // Wait this long after a file's last modification before announcing it, so
@@ -567,7 +574,7 @@ impl SyncCtx {
             data,
             labels,
             vec![],
-            self.ttl,
+            DATA_TTL,
         )?;
         self.rabta.publish(&envelope)?;
         info!("requested repair for {} ({} chunks)", path, missing.len());
@@ -681,17 +688,19 @@ impl SyncCtx {
         )?;
         let body =
             crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
-        let blob_hash = match self.rabta.put_blob(&body) {
-            Ok(hash) => hash,
-            Err(e) => {
-                // The relay shrank since startup: re-read its limit so the
-                // next scan re-chunks what no longer fits.
-                if e.downcast_ref::<rabta::BlobTooLarge>().is_some() {
-                    self.refresh_chunk_size();
-                }
-                return Err(e);
+        // Deterministic encryption means a re-serve has the same hash, so an
+        // existing blob only needs its announcement refreshed.
+        let blob_hash = hex::encode(crypto::sha256(&body));
+        if self.rabta.blob_exists(&blob_hash) {
+            debug!("blob {} already on relay, re-announcing", blob_hash);
+        } else if let Err(e) = self.rabta.put_blob(&body) {
+            // The relay shrank since startup: re-read its limit so the next
+            // scan re-chunks what no longer fits.
+            if e.downcast_ref::<rabta::BlobTooLarge>().is_some() {
+                self.refresh_chunk_size();
             }
-        };
+            return Err(e);
+        }
         let data = event::chunk_data(
             &self.machine.tag,
             rel,
@@ -737,7 +746,7 @@ impl SyncCtx {
         if wanted.is_empty() {
             return Ok(());
         }
-        let ttl = self.ttl;
+        let ttl = DATA_TTL;
         let mut file = File::open(path)?;
         let mut buf = vec![0u8; chunk_size];
         let mut served = 0u32;
@@ -898,7 +907,12 @@ impl SyncCtx {
             }
             let chunk_size = effective_chunk_size(p.chunk_size) as usize;
             let now = util::now_secs();
-            if now - p.last_repair_at >= repair_interval(p.repair_attempts) {
+            let interval = if p.have.is_empty() {
+                repair_interval(p.repair_attempts)
+            } else {
+                REPAIR_ACTIVE
+            };
+            if now - p.last_repair_at >= interval {
                 let have: HashSet<u32> = p.have.iter().copied().collect();
                 let missing: Vec<u32> =
                     (0..p.total).filter(|index| !have.contains(index)).collect();
@@ -1271,7 +1285,20 @@ impl SyncCtx {
                 // with a Range request instead of starting over.
                 let blob_path =
                     State::partial_dir(&self.folder).join(format!("{}.blob", blob_hash));
-                self.rabta.get_blob_to(blob_hash, &blob_path)?;
+                match self.rabta.get_blob_to(blob_hash, &blob_path) {
+                    Ok(()) => {}
+                    Err(e) if e.downcast_ref::<rabta::BlobGone>().is_some() => {
+                        // The relay forgot it. Keep the partial bytes (the
+                        // same chunk encrypts to the same blob) and ask again
+                        // next cycle instead of waiting out the backoff.
+                        if let Some(entry) = self.state.pending.get_mut(path) {
+                            entry.last_repair_at = 0;
+                            entry.repair_attempts = 0;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
                 let body = fs::read(&blob_path)?;
                 let _ = fs::remove_file(&blob_path);
                 let (salt, nonce, ciphertext) =

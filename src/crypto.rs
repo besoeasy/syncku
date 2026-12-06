@@ -111,15 +111,21 @@ fn derive_key(seed: &[u8; 32], salt: &[u8; 16]) -> Result<[u8; 32]> {
     Ok(okm)
 }
 
+/// Encrypt one chunk. Salt and nonce are derived from the AAD (the chunk hash)
+/// instead of being random: the same chunk always produces the same blob, so a
+/// peer re-serving it yields the same blob hash and an interrupted download can
+/// resume. The chunk hash is unique per plaintext, so a nonce never repeats for
+/// different data. The trade-off is that equal chunks look equal on the relay.
 pub fn encrypt_chunk(
     seed: &[u8; 32],
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<EncryptedChunk> {
+    let digest = sha256(aad);
     let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
+    salt.copy_from_slice(&digest[..16]);
     let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    nonce.copy_from_slice(&digest[16..28]);
     let key = derive_key(seed, &salt)?;
     let cipher = Aes256Gcm::new_from_slice(&key).context("aes key")?;
     let ciphertext = cipher
@@ -294,6 +300,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn chunk_encryption_is_deterministic() {
+        let seed = [7u8; 32];
+        let a = encrypt_chunk(&seed, b"same", b"aad-1").unwrap();
+        let b = encrypt_chunk(&seed, b"same", b"aad-1").unwrap();
+        assert_eq!(a.salt, b.salt);
+        assert_eq!(a.nonce, b.nonce);
+        assert_eq!(a.ciphertext, b.ciphertext);
+        let c = encrypt_chunk(&seed, b"same", b"aad-2").unwrap();
+        assert_ne!(a.nonce, c.nonce);
+        assert_ne!(a.ciphertext, c.ciphertext);
     }
 
     #[test]

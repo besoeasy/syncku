@@ -340,9 +340,15 @@ the file hash before they are moved into place.
 
 ### TTL and idle exit
 
-Every event lives for **1 hour**. The relay prices writes (1 battery unit per
-event, 100 per blob), not TTL hours, so a low battery does not shorten the TTL;
-the relay's battery mode is only logged.
+Metadata events (files, deletes, directories, manifests) live for **1 hour**.
+Chunk announcements and repair requests live for **100 seconds**: the relay is
+treated as lossy transport, and anything that expires is simply asked for
+again. That keeps megabytes of file data from lingering on a relay shared by
+many people, while a peer that was offline can still catch up from manifests.
+
+The relay prices writes (1 battery unit per event, 100 per blob), not TTL
+hours, so a low battery does not shorten the TTL; the relay's battery mode is
+only logged.
 
 The process exits after 1 hour without a scan change, pull, or successful
 repair. Set `"idle_timeout_secs": 0` to run continuously.

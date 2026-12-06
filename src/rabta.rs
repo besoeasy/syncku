@@ -33,6 +33,21 @@ impl std::fmt::Display for BlobTooLarge {
 
 impl std::error::Error for BlobTooLarge {}
 
+/// The relay no longer has a blob: it expired or was evicted. The caller
+/// should ask a peer to publish it again instead of treating this as fatal.
+#[derive(Debug)]
+pub struct BlobGone {
+    pub hash: String,
+}
+
+impl std::fmt::Display for BlobGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "relay no longer has blob {}", self.hash)
+    }
+}
+
+impl std::error::Error for BlobGone {}
+
 /// Read the blob limit out of a `/api/v1/node` response. The relay documents a
 /// blob as at most 0.1% of `STORAGE`, so fall back to that when the explicit
 /// field is missing.
@@ -191,6 +206,16 @@ impl Rabta {
         bail!("relay rejected blob ({} bytes): {}", body.len(), last)
     }
 
+    /// Whether the relay still has a blob. Any error counts as "no", because
+    /// the caller's fallback is simply to upload it again.
+    pub fn blob_exists(&self, hash: &str) -> bool {
+        let url = format!("{}/api/v1/blobs/{}", self.base, hash);
+        match self.blob_agent.head(&url).call() {
+            Ok(resp) => resp.status() == 200,
+            Err(_) => false,
+        }
+    }
+
     /// Download one blob into `path`, continuing from whatever is already
     /// there. The relay supports `Range`, so an interrupted transfer keeps
     /// its bytes instead of starting over.
@@ -200,6 +225,11 @@ impl Rabta {
         for attempt in 1..=ATTEMPTS {
             match self.fetch_blob_into(&url, path) {
                 Ok(()) => return Ok(()),
+                Err(FetchError::Gone) => {
+                    return Err(anyhow::Error::new(BlobGone {
+                        hash: hash.to_string(),
+                    }))
+                }
                 Err(FetchError::Fatal(detail)) => {
                     bail!("relay blob {} unavailable: {}", hash, detail)
                 }
@@ -265,6 +295,9 @@ impl Rabta {
                 // The file already holds the whole blob.
                 if code == 416 {
                     return Ok(());
+                }
+                if code == 404 {
+                    return Err(FetchError::Gone);
                 }
                 let detail = format!("HTTP {} {}", code, text);
                 if retryable_status(code) {
@@ -377,6 +410,8 @@ enum FetchError {
     Retry(String),
     /// The relay said no; retrying cannot help.
     Fatal(String),
+    /// The relay no longer has the blob.
+    Gone,
 }
 
 #[cfg(test)]
