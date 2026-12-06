@@ -10,7 +10,7 @@ central storage of your files.
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![License](https://img.shields.io/github/license/besoeasy/syncku)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/besoeasy/syncku?include_prereleases)](https://github.com/besoeasy/syncku/releases)
-[![Platform](https://img.shields.io/badge/platform-linux-informational)]()
+[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-informational)]()
 
 <img width="1200" height="620" alt="demo" src="https://github.com/user-attachments/assets/655d886e-e730-4bd8-b2ab-5e7f636ae620" />
 
