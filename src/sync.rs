@@ -28,6 +28,7 @@ pub struct SyncCtx {
     rabta: Rabta,
     signing: SigningKey,
     verifying: VerifyingKey,
+    serve_offset: HashMap<String, u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,7 +50,7 @@ impl SyncCtx {
         let signing = cfg.signing_key()?;
         let verifying = cfg.public_key()?;
         let rabta = Rabta::new(&cfg.relay_base(), &cfg.owner());
-        Ok(Self { folder, cfg, machine, state, rabta, signing, verifying })
+        Ok(Self { folder, cfg, machine, state, rabta, signing, verifying, serve_offset: HashMap::new() })
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -226,33 +227,42 @@ impl SyncCtx {
         if missing.is_empty() {
             return self.finalize_download(p);
         }
-        // request missing pieces (metadata request)
-        let req = serde_json::json!({"v":1,"k":"req","t":self.machine.tag,"fh":p.hash,"p":p.path,"miss":missing});
+        // request pieces (small event; no huge missing list)
+        let req = serde_json::json!({"v":1,"k":"req","t":self.machine.tag,"fh":p.hash,"p":p.path,"need":missing.len()});
         let labels = vec![format!("machine:{}", self.machine.tag), "meta".into(), "kind:req".into(), format!("file:{}", p.hash)];
         let env = event::make_envelope(&self.signing, &self.cfg.owner(), req, labels)?;
         self.rabta.publish(&env)?;
-        info!("requested {} missing pieces for {}", missing.len(), p.path);
+        debug!("requested pieces for {} ({} missing)", p.path, missing.len());
 
-        // try to fetch piece events now (may have been published already)
-        let (events, _) = self.rabta.list_page(0, 100, Some(&format!("file:{}", p.hash)), None)?; // simple first page
+        // fetch piece events (paginate)
         let mut got = p.have.clone();
         let mut got_set: HashSet<u32> = got.iter().copied().collect();
         let partial = State::partial_dir(&self.folder).join(format!("{}.part", p.hash));
         util::ensure_parent(&partial)?;
         let mut f = fs::OpenOptions::new().create(true).read(true).write(true).open(&partial)?;
         f.set_len(p.size)?;
-        for env in events {
-            let lbls = event::labels(&env);
-            if !lbls.iter().any(|l| l=="kind:piece") { continue; }
-            if event::verify(&env, &self.verifying).is_err() { continue; }
-            let bytes = match event::bytes(&env, &self.signing) { Ok(b)=>b, Err(_)=>continue };
-            let (index,total,plain_len,chunk_hash,chunk) = match decode_piece_payload(&bytes) { Ok(v)=>v, Err(_)=>continue };
-            if index >= p.total || total != p.total || got_set.contains(&index) { continue; }
-            if chunk.len() != plain_len as usize { continue; }
-            if crypto::sha256(&chunk) != chunk_hash { continue; }
-            f.seek(SeekFrom::Start(index as u64 * p.chunk_size as u64))?;
-            f.write_all(&chunk)?;
-            got_set.insert(index); got.push(index);
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        loop {
+            let (events, next) = self.rabta.list_page(0, 100, Some(&format!("file:{}", p.hash)), cursor.as_deref())?;
+            for env in events {
+                let lbls = event::labels(&env);
+                if !lbls.iter().any(|l| l=="kind:piece") { continue; }
+                if event::verify(&env, &self.verifying).is_err() { continue; }
+                let bytes = match event::bytes(&env, &self.signing) { Ok(b)=>b, Err(_)=>continue };
+                let (index,total,plain_len,chunk_hash,chunk) = match decode_piece_payload(&bytes) { Ok(v)=>v, Err(_)=>continue };
+                if index >= p.total || total != p.total || got_set.contains(&index) { continue; }
+                if chunk.len() != plain_len as usize { continue; }
+                if crypto::sha256(&chunk) != chunk_hash { continue; }
+                f.seek(SeekFrom::Start(index as u64 * p.chunk_size as u64))?;
+                f.write_all(&chunk)?;
+                got_set.insert(index); got.push(index);
+            }
+            if got.len() as u32 == p.total { break; }
+            match next {
+                Some(n) if seen_cursors.insert(n.clone()) => cursor = Some(n),
+                _ => break,
+            }
         }
         f.flush()?; drop(f);
         if let Some(entry) = self.state.pending.get_mut(&p.path) { entry.have = got.clone(); }
@@ -275,20 +285,21 @@ impl SyncCtx {
         Ok(())
     }
 
-    fn handle_requests(&self, requests: &[(String,String,Vec<u32>)], local: &BTreeMap<String, FileMeta>) -> Result<()> {
-        // map hash -> path
+    fn handle_requests(&mut self, requests: &[(String,String,Vec<u32>)], local: &BTreeMap<String, FileMeta>) -> Result<()> {
         let mut by_hash: HashMap<String, String> = HashMap::new();
         for (path, m) in local { by_hash.insert(m.hash.clone(), path.clone()); }
-        for (_from, fh, miss) in requests {
-            let Some(path) = by_hash.get(fh) else { continue };
-            let Some(m) = local.get(path) else { continue };
-            let local_path = self.folder.join(path);
+        for (_from, fh, _miss) in requests {
+            let Some(path) = by_hash.get(fh).cloned() else { continue };
+            let Some(m) = local.get(&path).cloned() else { continue };
+            let local_path = self.folder.join(&path);
             if !local_path.is_file() { continue; }
-            let want: Vec<u32> = if miss.is_empty() { (0..m.total).collect() } else { miss.clone() };
-            info!("serving {} pieces for {}", want.len().min(50), path);
+            let start = *self.serve_offset.get(fh).unwrap_or(&0);
             let mut file = File::open(&local_path)?;
             let mut buf = vec![0u8; m.chunk_size as usize];
-            for index in want.into_iter().take(50) { // bound per tick
+            let mut sent = 0u32;
+            let mut idx = start;
+            while sent < 50 && sent < m.total {
+                let index = idx % m.total;
                 file.seek(SeekFrom::Start(index as u64 * m.chunk_size as u64))?;
                 let n = read_chunk(&mut file, &mut buf)?;
                 let ch = crypto::sha256(&buf[..n]);
@@ -297,7 +308,11 @@ impl SyncCtx {
                 let labels = vec![format!("machine:{}", self.machine.tag), "kind:piece".into(), format!("file:{}", fh), format!("i:{}", index), format!("n:{}", m.total)];
                 let env = event::make_envelope_raw(&self.signing, &self.cfg.owner(), sealed, labels)?;
                 self.rabta.publish(&env)?;
+                idx = (idx + 1) % m.total;
+                sent += 1;
             }
+            self.serve_offset.insert(fh.clone(), idx);
+            info!("served {} pieces for {} (offset {})", sent, path, idx);
         }
         Ok(())
     }
