@@ -22,8 +22,6 @@ use crate::trash;
 use crate::util::{self, DEFAULT_CHUNK_SIZE};
 
 const PULL_PAGE: u32 = 100;
-// Chunk events only carry metadata now, so a full page is cheap.
-const CHUNK_PAGE: u32 = 100;
 // Chunk size is 80% of what the relay accepts per blob, leaving room for the
 // container header and for the relay to clamp STORAGE between runs.
 const CHUNK_PERCENT: u64 = 80;
@@ -42,10 +40,6 @@ const REPAIR_ACTIVE: i64 = 30;
 // asked for again, but a too-short TTL makes big files impossible because
 // early chunks expire before later ones are even published.
 const DATA_TTL: i64 = 3600;
-// Keep watching a file's chunk announcements this long after the last one.
-// Must be generous: uploading a single large chunk over a slow link can
-// take minutes, and we should not give up while the peer is still serving.
-const DOWNLOAD_IDLE: Duration = Duration::from_secs(300);
 // Wait this long after a file's last modification before announcing it, so
 // half-written files are not synced mid-write.
 const SETTLE_SECS: i64 = 100;
@@ -63,6 +57,25 @@ const MANIFEST_PAGE_BUDGET: usize = event::MAX_EVENT_BYTES - 30_000;
 const TOMBSTONE_RETENTION: i64 = 30 * 24 * 3600;
 const TRANSFER_TEMPLATE: &str =
     "{spinner:.green} {msg} [{bar:28.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Piece {
+    i: u32,
+    ch: String,
+    bh: String,
+    z: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PieceManifest {
+    v: u32,
+    fh: String,
+    fs: u64,
+    cs: u32,
+    n: u32,
+    pieces: Vec<Piece>,
+}
+
 
 pub struct SyncCtx {
     pub folder: PathBuf,
@@ -111,6 +124,8 @@ struct Claim {
     chunk_size: u64,
     /// Machine whose manifest made the claim, used to address repairs.
     from: String,
+    manifest_blob: String,
+    manifest_len: u32,
 }
 
 impl SyncCtx {
@@ -593,85 +608,61 @@ impl SyncCtx {
         mtime: i64,
         mtime_ns: i64,
     ) -> Result<bool> {
-        let total = if size == 0 {
-            0
-        } else {
-            size.div_ceil(self.chunk_size as u64) as u32
-        };
-
+        let total = if size == 0 { 0 } else { size.div_ceil(self.chunk_size as u64) as u32 };
         let (file_hash, hashed_size, hashed_chunks) = hash_file(path, self.chunk_size)?;
         if hashed_size != size || hashed_chunks != total {
             debug!("{} changed while hashing, will retry", rel);
             return Ok(false);
         }
         let fh_hex = hex::encode(file_hash);
-
         if let Some(existing) = self.state.files.get(rel) {
-            if existing.hash == fh_hex
-                && existing.size == size
-                && existing.mtime == mtime
-                && existing.mtime_ns == mtime_ns
-            {
+            if existing.hash == fh_hex && existing.size == size && existing.mtime == mtime && existing.mtime_ns == mtime_ns {
                 return Ok(false);
             }
         }
-        let ttl = self.ttl;
-
         let after = fs::metadata(path)?;
-        if after.len() != size
-            || mtime_of(&after) != mtime
-            || mtime_ns_of(&after) != mtime_ns
-        {
+        if after.len() != size || mtime_of(&after) != mtime || mtime_ns_of(&after) != mtime_ns {
             debug!("{} changed during upload, skipping file event", rel);
             return Ok(false);
         }
 
-        let data = event::file_data(
-            &self.machine.tag,
-            rel,
-            &fh_hex,
-            size,
-            mtime,
-            total,
-            self.chunk_size as u32,
-        );
+        // Build manifest and seed pieces (torrent-like): upload each blob, announce piece.
+        let mut file = File::open(path)?;
+        let mut buf = vec![0u8; self.chunk_size];
+        let mut pieces: Vec<Piece> = Vec::with_capacity(total as usize);
+        for index in 0..total {
+            let n = read_chunk(&mut file, &mut buf)?;
+            let piece = self.publish_piece_from_plaintext(rel, &fh_hex, size, mtime, index, total, &buf[..n], self.chunk_size as u32)?;
+            pieces.push(piece);
+        }
+        let manifest = PieceManifest { v: 3, fh: fh_hex.clone(), fs: size, cs: self.chunk_size as u32, n: total, pieces };
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        let manifest_aad = format!("manifest:{}", fh_hex);
+        let enc = crypto::encrypt_chunk(&self.signing.to_bytes(), &manifest_bytes, manifest_aad.as_bytes())?;
+        let manifest_body = crypto::wrap_container(&enc.salt, &enc.nonce, &enc.ciphertext);
+        let manifest_blob_hash = hex::encode(crypto::sha256(&manifest_body));
+        if !self.rabta.blob_exists(&manifest_blob_hash) {
+            self.rabta.put_blob(&manifest_body)?;
+        }
+
+        let data = event::file_data(&self.machine.tag, rel, &fh_hex, size, mtime, total, self.chunk_size as u32, &manifest_blob_hash, manifest_bytes.len() as u32);
         let labels = event::file_labels(&self.machine.tag, &fh_hex);
-        let envelope = event::make_envelope(
-            &self.signing,
-            &self.config.owner(),
-            data,
-            labels,
-            vec![],
-            ttl,
-        )?;
+        let envelope = event::make_envelope(&self.signing, &self.config.owner(), data, labels, vec![manifest_blob_hash.clone()], self.ttl)?;
         self.rabta.publish(&envelope)?;
 
-        self.state.files.insert(
-            rel.to_string(),
-            FileState {
-                size,
-                mtime,
-                mtime_ns,
-                hash: fh_hex,
-                tag: self.machine.tag.clone(),
-                chunk_size: self.chunk_size as u64,
-            },
-        );
+        self.state.files.insert(rel.to_string(), FileState { size, mtime, mtime_ns, hash: fh_hex, tag: self.machine.tag.clone(), chunk_size: self.chunk_size as u64, manifest_blob: manifest_blob_hash.clone(), manifest_len: manifest_bytes.len() as u32 });
         self.state.tombstones.remove(rel);
         self.state.pending_file_deletes.remove(rel);
         if let Some(pending) = self.state.pending.remove(rel) {
-            let partial =
-                State::partial_dir(&self.folder).join(format!("{}.part", pending.hash));
+            let partial = State::partial_dir(&self.folder).join(format!("{}.part", pending.hash));
             let _ = fs::remove_file(partial);
         }
-        info!("published {} ({} bytes, {} chunks)", rel, size, total);
+        info!("published {} ({} bytes, {} pieces)", rel, size, total);
         Ok(true)
     }
 
-    /// Encrypt one chunk and publish it as a chunk event. Used when serving
-    /// a peer's request.
-    #[allow(clippy::too_many_arguments)]
-    fn publish_chunk(
+
+    fn publish_piece_from_plaintext(
         &mut self,
         rel: &str,
         fh_hex: &str,
@@ -680,31 +671,23 @@ impl SyncCtx {
         index: u32,
         total: u32,
         plaintext: &[u8],
-        ttl: i64,
         chunk_size: u32,
-    ) -> Result<()> {
+    ) -> Result<Piece> {
         let chunk_hash = hex::encode(crypto::sha256(plaintext));
-        let encrypted = crypto::encrypt_chunk(
-            &self.signing.to_bytes(),
-            plaintext,
-            chunk_hash.as_bytes(),
-        )?;
-        let body =
-            crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
-        // Deterministic encryption means a re-serve has the same hash, so an
-        // existing blob only needs its announcement refreshed.
+        let encrypted = crypto::encrypt_chunk(&self.signing.to_bytes(), plaintext, chunk_hash.as_bytes())?;
+        let body = crypto::wrap_container(&encrypted.salt, &encrypted.nonce, &encrypted.ciphertext);
         let blob_hash = hex::encode(crypto::sha256(&body));
-        if self.rabta.blob_exists(&blob_hash) {
-            debug!("blob {} already on relay, re-announcing", blob_hash);
-        } else if let Err(e) = self.rabta.put_blob(&body) {
-            // The relay shrank since startup: re-read its limit so the next
-            // scan re-chunks what no longer fits.
-            if e.downcast_ref::<rabta::BlobTooLarge>().is_some() {
-                self.refresh_chunk_size();
+        if !self.rabta.blob_exists(&blob_hash) {
+            if let Err(e) = self.rabta.put_blob(&body) {
+                if e.downcast_ref::<rabta::BlobTooLarge>().is_some() {
+                    self.refresh_chunk_size();
+                }
+                return Err(e);
             }
-            return Err(e);
+        } else {
+            debug!("blob {} already on relay, re-announcing", blob_hash);
         }
-        let data = event::chunk_data(
+        let data = event::piece_data(
             &self.machine.tag,
             rel,
             fh_hex,
@@ -713,24 +696,19 @@ impl SyncCtx {
             index,
             total,
             &chunk_hash,
+            &blob_hash,
             chunk_size,
             plaintext.len() as u32,
         );
-        let labels = event::chunk_labels(&self.machine.tag, &chunk_hash, fh_hex);
-        let envelope = event::make_envelope(
-            &self.signing,
-            &self.config.owner(),
-            data,
-            labels,
-            vec![blob_hash],
-            ttl,
-        )?;
-        self.rabta.publish(&envelope)
+        let labels = event::piece_labels(&self.machine.tag, fh_hex, index, &blob_hash);
+        let envelope = event::make_envelope(&self.signing, &self.config.owner(), data, labels, vec![blob_hash.clone()], DATA_TTL)?;
+        self.rabta.publish(&envelope)?;
+        Ok(Piece { i: index, ch: chunk_hash, bh: blob_hash, z: plaintext.len() as u32 })
     }
 
-    /// Serve a peer's request: publish only the chunks it is missing.
+    /// Serve requested pieces by index (repair response).
     #[allow(clippy::too_many_arguments)]
-    fn serve_chunks(
+    fn serve_pieces(
         &mut self,
         rel: &str,
         path: &Path,
@@ -740,39 +718,20 @@ impl SyncCtx {
         requested: &[u32],
         chunk_size: usize,
     ) -> Result<()> {
-        let total = if size == 0 {
-            0
-        } else {
-            size.div_ceil(chunk_size as u64) as u32
-        };
+        let total = if size == 0 { 0 } else { size.div_ceil(chunk_size as u64) as u32 };
         let wanted = wanted_chunks(requested, total);
-        if wanted.is_empty() {
-            return Ok(());
-        }
-        let ttl = DATA_TTL;
+        if wanted.is_empty() { return Ok(()); }
         let mut file = File::open(path)?;
         let mut buf = vec![0u8; chunk_size];
         let mut served = 0u32;
         for index in wanted {
             file.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
             let n = read_chunk(&mut file, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            self.publish_chunk(
-                rel,
-                fh_hex,
-                size,
-                mtime,
-                index,
-                total,
-                &buf[..n],
-                ttl,
-                chunk_size as u32,
-            )?;
+            if n == 0 { break; }
+            self.publish_piece_from_plaintext(rel, fh_hex, size, mtime, index, total, &buf[..n], chunk_size as u32)?;
             served += 1;
         }
-        info!("served {} chunk(s) of {} for peer", served, rel);
+        info!("served {} piece(s) of {} for peer", served, rel);
         Ok(())
     }
 
@@ -935,7 +894,7 @@ impl SyncCtx {
                 }
             }
             match self.download_file(
-                &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag, chunk_size,
+                &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag, chunk_size, &p.manifest_blob, p.manifest_len,
             ) {
                 Ok(true) => changed = true,
                 Ok(false) => {}
@@ -1004,152 +963,91 @@ impl SyncCtx {
     }
 
     fn process_file_event(&mut self, data: &Value, tag: &str) -> Result<()> {
-        let path = data
-            .get("p")
-            .and_then(|v| v.as_str())
-            .context("file event missing path")?;
-        if !safe_event_path(path) {
-            bail!("unsafe path in file event: {}", path);
-        }
-        if self.is_ignored_rel(path, false) {
-            return Ok(());
-        }
-        let file_hash = data
-            .get("fh")
-            .and_then(|v| v.as_str())
-            .context("file event missing hash")?;
-        let size = data
-            .get("fs")
-            .and_then(|v| v.as_u64())
-            .context("file event missing size")?;
-        let mtime = data
-            .get("m")
-            .and_then(|v| v.as_i64())
-            .context("file event missing mtime")?;
-        let total = data
-            .get("n")
-            .and_then(|v| v.as_u64())
-            .context("file event missing chunk count")? as u32;
-        // Old events were chunked at the fixed 64 KB.
-        let chunk_size =
-            effective_chunk_size(data.get("cs").and_then(|v| v.as_u64()).unwrap_or(0)) as usize;
-
-        let expected = if size == 0 {
-            0
-        } else {
-            size.div_ceil(chunk_size as u64) as u32
-        };
-        if total != expected {
-            bail!("file event has inconsistent chunk count");
-        }
+        let path = data.get("p").and_then(|v| v.as_str()).context("file event missing path")?;
+        if !safe_event_path(path) { bail!("unsafe path in file event: {}", path); }
+        if self.is_ignored_rel(path, false) { return Ok(()); }
+        let file_hash = data.get("fh").and_then(|v| v.as_str()).context("file event missing hash")?;
+        let size = data.get("fs").and_then(|v| v.as_u64()).context("file event missing size")?;
+        let mtime = data.get("m").and_then(|v| v.as_i64()).context("file event missing mtime")?;
+        let total = data.get("n").and_then(|v| v.as_u64()).context("file event missing chunk count")? as u32;
+        let chunk_size = effective_chunk_size(data.get("cs").and_then(|v| v.as_u64()).unwrap_or(0)) as usize;
+        let manifest_blob = data.get("mb").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let manifest_len = data.get("ml").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let expected = if size == 0 { 0 } else { size.div_ceil(chunk_size as u64) as u32 };
+        if total != expected { bail!("file event has inconsistent chunk count"); }
 
         if let Some(tombstone) = self.state.tombstones.get(path) {
             let same_machine = tombstone.tag == tag;
-            if !same_machine && !version_newer(mtime, tag, tombstone.mtime, &tombstone.tag)
-            {
-                return Ok(());
-            }
+            if !same_machine && !version_newer(mtime, tag, tombstone.mtime, &tombstone.tag) { return Ok(()); }
         }
 
         let local_path = self.local_path(path);
         if local_path.exists() {
             if local_path.is_dir() {
-                // A directory lost the path to a file; only replace it when
-                // it is empty. Otherwise retry after its files are deleted.
                 if fs::remove_dir(&local_path).is_err() {
-                    self.state.pending.insert(
-                        path.to_string(),
-                        PendingFile {
-                            hash: file_hash.to_string(),
-                            size,
-                            mtime,
-                            total,
-                            have: vec![],
-                            tag: tag.to_string(),
-                            last_repair_at: 0,
-                            target: None,
-                            chunk_size: chunk_size as u64,
-                            last_seen_at: 0,
-                            repair_attempts: 0,
-                        },
-                    );
+                    self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob: manifest_blob.clone(), manifest_len });
                     return Ok(());
                 }
             } else {
                 let meta = fs::metadata(&local_path)?;
                 let local_mtime = mtime_of(&meta);
-                if local_mtime > mtime {
-                    return Ok(());
-                }
-                if local_mtime == mtime && self.machine.tag.as_str() > tag {
-                    return Ok(());
-                }
+                if local_mtime > mtime { return Ok(()); }
+                if local_mtime == mtime && self.machine.tag.as_str() > tag { return Ok(()); }
                 if let Some(existing) = self.state.files.get(path) {
-                    if existing.hash == file_hash && existing.mtime == mtime {
-                        return Ok(());
-                    }
+                    if existing.hash == file_hash && existing.mtime == mtime { return Ok(()); }
                 }
             }
         }
 
-        info!(
-            "pulling {} ({} bytes, {} chunks) from {}",
-            path, size, total, tag
-        );
-
+        info!("pulling {} ({} bytes, {} pieces) from {}", path, size, total, tag);
         if total == 0 {
             util::ensure_parent(&local_path)?;
-            if local_path.is_file()
-                && !self.preserve_local_conflict(path, &local_path, file_hash, chunk_size)?
-            {
+            if local_path.is_file() && !self.preserve_local_conflict(path, &local_path, file_hash, chunk_size)? {
                 trash::trash_file(&self.folder, path, &local_path)?;
             }
             fs::write(&local_path, b"")?;
             set_mtime(&local_path, mtime)?;
             let meta = fs::metadata(&local_path)?;
-            self.state.files.insert(
-                path.to_string(),
-                FileState {
-                    size: 0,
-                    mtime,
-                    mtime_ns: mtime_ns_of(&meta),
-                    hash: file_hash.to_string(),
-                    tag: tag.to_string(),
-                    chunk_size: chunk_size as u64,
-                },
-            );
+            self.state.files.insert(path.to_string(), FileState { size: 0, mtime, mtime_ns: mtime_ns_of(&meta), hash: file_hash.to_string(), tag: tag.to_string(), chunk_size: chunk_size as u64, manifest_blob: String::new(), manifest_len: 0 });
             self.state.tombstones.remove(path);
             self.state.pending.remove(path);
             self.state.pending_file_deletes.remove(path);
             return Ok(());
         }
 
-        match self.download_file(path, file_hash, size, mtime, total, &[], tag, chunk_size) {
+        match self.download_file(path, file_hash, size, mtime, total, &[], tag, chunk_size, &manifest_blob, manifest_len) {
             Ok(_) => Ok(()),
             Err(e) => {
                 warn!("download {} failed: {:#}", path, e);
-                self.state.pending.insert(
-                    path.to_string(),
-                    PendingFile {
-                        hash: file_hash.to_string(),
-                        size,
-                        mtime,
-                        total,
-                        have: vec![],
-                        tag: tag.to_string(),
-                        last_repair_at: 0,
-                        target: None,
-                        chunk_size: chunk_size as u64,
-                        last_seen_at: 0,
-                        repair_attempts: 0,
-                    },
-                );
+                self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob, manifest_len });
                 Ok(())
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn load_manifest(&self, file_hash: &str, manifest_blob: &str, manifest_len: u32) -> Result<PieceManifest> {
+        if manifest_blob.is_empty() {
+            bail!("file event missing manifest blob hash for {}", file_hash);
+        }
+        let cache = State::partial_dir(&self.folder).join(format!("{}.manifest.json", file_hash));
+        if let Ok(raw) = fs::read(&cache) {
+            if let Ok(m) = serde_json::from_slice::<PieceManifest>(&raw) { return Ok(m); }
+        }
+        let blob_path = State::partial_dir(&self.folder).join(format!("{}.blob", manifest_blob));
+        self.rabta.get_blob_to(manifest_blob, &blob_path)?;
+        let body = fs::read(&blob_path)?;
+        let _ = fs::remove_file(&blob_path);
+        let (salt, nonce, ciphertext) = crypto::unwrap_container(&body, manifest_len as usize)?;
+        let manifest_bytes = crypto::decrypt_chunk(&self.signing.to_bytes(), &salt, &nonce, format!("manifest:{}", file_hash).as_bytes(), &ciphertext)?;
+        let manifest: PieceManifest = serde_json::from_slice(&manifest_bytes)?;
+        if manifest.fh != file_hash {
+            bail!("manifest file hash mismatch");
+        }
+        let _ = fs::write(&cache, serde_json::to_vec(&manifest)?);
+        Ok(manifest)
+    }
+
     fn download_file(
         &mut self,
         path: &str,
@@ -1160,296 +1058,92 @@ impl SyncCtx {
         have: &[u32],
         tag: &str,
         chunk_size: usize,
+        manifest_blob: &str,
+        manifest_len: u32,
     ) -> Result<bool> {
-        if !safe_event_path(path) {
-            bail!("unsafe path in pending download: {}", path);
-        }
+        if !safe_event_path(path) { bail!("unsafe path in pending download: {}", path); }
         let was_pending = self.state.pending.contains_key(path);
-        let target = self
-            .state
-            .pending
-            .get(path)
-            .and_then(|entry| entry.target.clone());
-        // Only look at announcements newer than the last ones handled.
-        let mut since = self
-            .state
-            .pending
-            .get(path)
-            .map(|entry| entry.last_seen_at)
-            .unwrap_or(0);
-        let old_attempts = self
-            .state
-            .pending
-            .get(path)
-            .map(|entry| entry.repair_attempts)
-            .unwrap_or(0);
-        let partial_path =
-            State::partial_dir(&self.folder).join(format!("{}.part", file_hash));
+        let target = self.state.pending.get(path).and_then(|entry| entry.target.clone());
+        let old_attempts = self.state.pending.get(path).map(|entry| entry.repair_attempts).unwrap_or(0);
+
+        let manifest = self.load_manifest(file_hash, manifest_blob, manifest_len)?;
+        let partial_path = State::partial_dir(&self.folder).join(format!("{}.part", file_hash));
         util::ensure_parent(&partial_path)?;
-        // `have` only describes the partial if it is still on disk.
         let resuming = partial_path.exists();
-        let mut partial = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&partial_path)?;
+        let mut partial = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&partial_path)?;
         partial.set_len(size)?;
 
         let mut received = vec![false; total as usize];
         let mut received_count = 0u32;
         if resuming {
             for &index in have {
-                if let Some(slot) = received.get_mut(index as usize) {
-                    if !*slot {
-                        *slot = true;
-                        received_count += 1;
-                    }
-                }
+                if let Some(slot) = received.get_mut(index as usize) { if !*slot { *slot = true; received_count += 1; } }
             }
         }
         let entry_received = received_count;
         let bar = transfer_bar("downloading", path, size);
         if resuming {
-            bar.set_position(
-                have.iter()
-                    .map(|&index| chunk_len(size, index, chunk_size))
-                    .sum(),
-            );
+            bar.set_position(have.iter().map(|&index| chunk_len(size, index, chunk_size)).sum());
         }
 
-        let label = format!("file:{}", file_hash);
-        let mut cursor: Option<String> = None;
-        let mut seen_cursors: HashSet<String> = HashSet::new();
-        let mut pages = 0u32;
-        // The peer uploads chunks one at a time, so keep watching for new
-        // announcements instead of giving up after one listing. Stop once
-        // nothing new has arrived for DOWNLOAD_IDLE.
-        let mut last_progress = Instant::now();
-
-        loop {
-            pages += 1;
-            if pages > MAX_PAGES {
-                bail!("chunk pagination did not terminate");
+        let mut missing_blob = false;
+        for piece in &manifest.pieces {
+            let index = piece.i;
+            if index >= total || received.get(index as usize).copied().unwrap_or(true) { continue; }
+            let blob_path = State::partial_dir(&self.folder).join(format!("{}.blob", piece.bh));
+            match self.rabta.get_blob_to(&piece.bh, &blob_path) {
+                Ok(()) => {}
+                Err(e) if e.downcast_ref::<rabta::BlobGone>().is_some() => {
+                    missing_blob = true;
+                    debug!("piece {} of {} missing on relay", index, path);
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
-            let before = received_count;
-            let mut poll_seen = since;
-            let (events, next) =
-                self.rabta
-                    .list_page(since, CHUNK_PAGE, Some(&label), cursor.as_deref())?;
-
-            for envelope in events {
-                let created = event::event_created_at(&envelope);
-                if created > poll_seen {
-                    poll_seen = created;
-                }
-                if let Err(e) = event::verify_envelope(&envelope, &self.verifying) {
-                    debug!("skipping invalid chunk event: {:#}", e);
-                    continue;
-                }
-                let data = match event::event_data(&envelope, &self.signing) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        debug!("skipping unreadable chunk event: {:#}", e);
-                        continue;
-                    }
-                };
-                if data.get("k").and_then(|v| v.as_str()) != Some("c") {
-                    continue;
-                }
-                if data.get("fh").and_then(|v| v.as_str()) != Some(file_hash) {
-                    continue;
-                }
-                let index = match data.get("i").and_then(|v| v.as_u64()) {
-                    Some(i) if (i as u32) < total => i as u32,
-                    _ => continue,
-                };
-                if received[index as usize] {
-                    continue;
-                }
-                let chunk_hash = match data.get("h").and_then(|v| v.as_str()) {
-                    Some(h) => h,
-                    None => continue,
-                };
-                let plaintext_len = match data.get("z").and_then(|v| v.as_u64()) {
-                    Some(z) => z as usize,
-                    None => continue,
-                };
-                let blob_hash = match envelope
-                    .get("blobs")
-                    .and_then(|v| v.as_array())
-                    .and_then(|items| items.first())
-                    .and_then(|v| v.as_str())
-                {
-                    Some(h) => h,
-                    None => continue,
-                };
-                // Keep the bytes on disk so an interrupted download resumes
-                // with a Range request instead of starting over.
-                let blob_path =
-                    State::partial_dir(&self.folder).join(format!("{}.blob", blob_hash));
-                match self.rabta.get_blob_to(blob_hash, &blob_path) {
-                    Ok(()) => {}
-                    Err(e) if e.downcast_ref::<rabta::BlobGone>().is_some() => {
-                        // The relay forgot it. Keep the partial bytes (the
-                        // same chunk encrypts to the same blob) and ask again
-                        // next cycle instead of waiting out the backoff.
-                        if let Some(entry) = self.state.pending.get_mut(path) {
-                            entry.last_repair_at = 0;
-                            entry.repair_attempts = 0;
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-                let body = fs::read(&blob_path)?;
-                let _ = fs::remove_file(&blob_path);
-                let (salt, nonce, ciphertext) =
-                    match crypto::unwrap_container(&body, plaintext_len) {
-                        Ok(parts) => parts,
-                        Err(e) => {
-                            debug!("bad blob for {}:{}: {:#}", file_hash, index, e);
-                            continue;
-                        }
-                    };
-                let plaintext = match crypto::decrypt_chunk(
-                    &self.signing.to_bytes(),
-                    &salt,
-                    &nonce,
-                    chunk_hash.as_bytes(),
-                    &ciphertext,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        debug!(
-                            "chunk decrypt failed for {}:{}: {:#}",
-                            file_hash, index, e
-                        );
-                        continue;
-                    }
-                };
-                if crypto::sha256_hex(&plaintext) != chunk_hash {
-                    warn!("chunk hash mismatch for {}:{}", file_hash, index);
-                    continue;
-                }
-                partial.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
-                partial.write_all(&plaintext)?;
-                received[index as usize] = true;
-                received_count += 1;
-                bar.set_position(bar.position() + plaintext.len() as u64);
-            }
-
-            if received_count == total {
-                break;
-            }
-
-            if let Some(c) = next {
-                if !seen_cursors.insert(c.clone()) {
-                    bail!("chunk pagination loop detected");
-                }
-                cursor = Some(c);
+            let body = fs::read(&blob_path)?;
+            let _ = fs::remove_file(&blob_path);
+            let (salt, nonce, ciphertext) = crypto::unwrap_container(&body, piece.z as usize)?;
+            let plaintext = crypto::decrypt_chunk(&self.signing.to_bytes(), &salt, &nonce, piece.ch.as_bytes(), &ciphertext)?;
+            if crypto::sha256_hex(&plaintext) != piece.ch {
+                warn!("piece hash mismatch for {}:{}", file_hash, index);
                 continue;
             }
-
-            since = poll_seen;
-            if let Some(entry) = self.state.pending.get_mut(path) {
-                entry.last_seen_at = since;
-            }
-            cursor = None;
-            seen_cursors.clear();
-            if received_count > before {
-                last_progress = Instant::now();
-                continue;
-            }
-            // Nothing received yet: don't hold the cycle waiting for a peer
-            // that may be offline. Once a transfer is under way, keep watching
-            // for the next chunk it uploads.
-            if received_count == 0 || last_progress.elapsed() >= DOWNLOAD_IDLE {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(5));
+            partial.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
+            partial.write_all(&plaintext)?;
+            received[index as usize] = true;
+            received_count += 1;
+            bar.set_position(bar.position() + plaintext.len() as u64);
         }
 
         partial.flush()?;
         partial.sync_all()?;
         drop(partial);
         bar.finish_and_clear();
-        debug!(
-            "{}: {} of {} chunks from relay across {} page(s)",
-            path, received_count, total, pages
-        );
 
         if received_count < total {
-            let missing: Vec<u32> = received
-                .iter()
-                .enumerate()
-                .filter(|(_, got)| !**got)
-                .map(|(index, _)| index as u32)
-                .collect();
-            warn!(
-                "{}: missing {} of {} chunks on relay, will retry",
-                path,
-                missing.len(),
-                total
-            );
-            if !was_pending {
-                if let Err(e) = self.publish_repair(
-                    path,
-                    file_hash,
-                    &missing,
-                    target.as_deref(),
-                    chunk_size as u32,
-                ) {
+            let missing: Vec<u32> = received.iter().enumerate().filter(|(_, got)| !**got).map(|(i, _)| i as u32).collect();
+            warn!("{}: missing {} of {} pieces, will retry", path, missing.len(), total);
+            let should_request = !was_pending || missing_blob;
+            if should_request {
+                if let Err(e) = self.publish_repair(path, file_hash, &missing, target.as_deref(), chunk_size as u32) {
                     warn!("repair request failed: {:#}", e);
                 }
             }
-            let have: Vec<u32> = received
-                .iter()
-                .enumerate()
-                .filter(|(_, got)| **got)
-                .map(|(index, _)| index as u32)
-                .collect();
-            let last_repair_at = if was_pending {
-                self.state
-                    .pending
-                    .get(path)
-                    .map(|entry| entry.last_repair_at)
-                    .unwrap_or(0)
-            } else {
-                util::now_secs()
-            };
-            // New chunks arrived: ask again soon if the rest is still missing.
-            let repair_attempts = if received_count > entry_received {
-                0
-            } else {
-                old_attempts
-            };
-            self.state.pending.insert(
-                path.to_string(),
-                PendingFile {
-                    hash: file_hash.to_string(),
-                    size,
-                    mtime,
-                    total,
-                    have,
-                    tag: tag.to_string(),
-                    last_repair_at,
-                    target: None,
-                    chunk_size: chunk_size as u64,
-                    last_seen_at: since,
-                    repair_attempts,
-                },
-            );
+            let have: Vec<u32> = received.iter().enumerate().filter(|(_, got)| **got).map(|(i, _)| i as u32).collect();
+            let last_repair_at = if should_request { util::now_secs() } else { self.state.pending.get(path).map(|e| e.last_repair_at).unwrap_or(0) };
+            let repair_attempts = if received_count > entry_received { 0 } else { old_attempts };
+            self.state.pending.insert(path.to_string(), PendingFile {
+                hash: file_hash.to_string(), size, mtime, total, have, tag: tag.to_string(), last_repair_at,
+                target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts,
+                manifest_blob: manifest_blob.to_string(),
+                manifest_len,
+            });
             return Ok(false);
         }
 
         if let Err(e) = verify_file_hash(&partial_path, file_hash, total, chunk_size) {
             let _ = fs::remove_file(&partial_path);
-            if let Some(entry) = self.state.pending.get_mut(path) {
-                // The partial is gone: never trust the old chunk list again.
-                entry.have.clear();
-                entry.last_repair_at = 0;
-            }
+            if let Some(entry) = self.state.pending.get_mut(path) { entry.have.clear(); entry.last_repair_at = 0; }
             return Err(e);
         }
 
@@ -1458,25 +1152,14 @@ impl SyncCtx {
         util::ensure_parent(&final_path)?;
         if final_path.exists() {
             if final_path.is_dir() {
-                fs::remove_dir(&final_path)
-                    .with_context(|| format!("replace directory {}", final_path.display()))?;
+                fs::remove_dir(&final_path).with_context(|| format!("replace directory {}", final_path.display()))?;
             } else if !self.preserve_local_conflict(path, &final_path, file_hash, chunk_size)? {
                 trash::trash_file(&self.folder, path, &final_path)?;
             }
         }
         fs::rename(&partial_path, &final_path)?;
         let meta = fs::metadata(&final_path)?;
-        self.state.files.insert(
-            path.to_string(),
-            FileState {
-                size,
-                mtime,
-                mtime_ns: mtime_ns_of(&meta),
-                hash: file_hash.to_string(),
-                tag: tag.to_string(),
-                chunk_size: chunk_size as u64,
-            },
-        );
+        self.state.files.insert(path.to_string(), FileState { size, mtime, mtime_ns: mtime_ns_of(&meta), hash: file_hash.to_string(), tag: tag.to_string(), chunk_size: chunk_size as u64, manifest_blob: manifest_blob.to_string(), manifest_len });
         self.state.tombstones.remove(path);
         self.state.pending.remove(path);
         self.state.pending_file_deletes.remove(path);
@@ -1706,6 +1389,8 @@ impl SyncCtx {
                     tag: entry.tag.clone(),
                     chunk_size: entry.chunk_size,
                     from: tag.clone(),
+                    manifest_blob: entry.manifest_blob.clone(),
+                    manifest_len: entry.manifest_len,
                 };
                 match claims.get(&entry.path) {
                     Some(best) if !claim_better(&claim, best) => {}
@@ -1760,6 +1445,8 @@ impl SyncCtx {
                             chunk_size,
                             last_seen_at: 0,
                             repair_attempts: 0,
+                            manifest_blob: claim.manifest_blob.clone(),
+                            manifest_len: claim.manifest_len,
                         },
                     );
                     changed = true;
@@ -1948,8 +1635,8 @@ impl SyncCtx {
         let meta = fs::metadata(&local_path)?;
         let size = meta.len();
         let mtime = mtime_of(&meta);
-        info!("peer requested {} chunk(s) of {}", requested.len(), path);
-        self.serve_chunks(
+        info!("peer requested {} piece(s) of {}", requested.len(), path);
+        self.serve_pieces(
             path,
             &local_path,
             file_hash,
@@ -2558,6 +2245,8 @@ mod tests {
             tag: "a".to_string(),
             chunk_size: DEFAULT_CHUNK_SIZE as u64,
             from: "x".to_string(),
+            manifest_blob: String::new(),
+            manifest_len: 0,
         };
         let newer = Claim {
             mtime: 11,

@@ -23,6 +23,10 @@ pub struct Entry {
     pub tag: String,
     /// Chunk size the file hash was computed with.
     pub chunk_size: u64,
+    /// Manifest blob hash for v3 piece transfer.
+    pub manifest_blob: String,
+    /// Manifest plaintext length.
+    pub manifest_len: u32,
 }
 
 /// One page of a machine's state manifest.
@@ -139,6 +143,8 @@ pub fn local_entries(state: &State, machine: &str) -> Vec<Entry> {
             } else {
                 file.chunk_size
             },
+            manifest_blob: file.manifest_blob.clone(),
+            manifest_len: file.manifest_len,
         });
     }
     for (path, tomb) in &state.tombstones {
@@ -150,6 +156,8 @@ pub fn local_entries(state: &State, machine: &str) -> Vec<Entry> {
             mtime: tomb.mtime,
             tag: tomb.tag.clone(),
             chunk_size: 0,
+            manifest_blob: String::new(),
+            manifest_len: 0,
         });
     }
     entries.sort_by(|a, b| {
@@ -175,6 +183,9 @@ pub fn root(entries: &[Entry]) -> String {
         hasher.update(entry.tag.as_bytes());
         hasher.update([0]);
         hasher.update(entry.chunk_size.to_le_bytes());
+        hasher.update(entry.manifest_blob.as_bytes());
+        hasher.update([0]);
+        hasher.update(entry.manifest_len.to_le_bytes());
     }
     hex::encode(hasher.finalize())
 }
@@ -191,6 +202,8 @@ fn entry_value(entry: &Entry) -> Value {
         entry.mtime,
         entry.tag,
         entry.chunk_size,
+        entry.manifest_blob,
+        entry.manifest_len,
     ])
 }
 
@@ -286,8 +299,8 @@ pub fn parse_page(data: &Value) -> Result<Option<Page>> {
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let parts = item.as_array().context("manifest entry is not an array")?;
-        // Old manifests have six fields; the chunk size was a fixed 64 KB.
-        if parts.len() != 6 && parts.len() != 7 {
+        // Old manifests have six/seven fields; v3 adds manifest blob hash/len.
+        if parts.len() < 6 || parts.len() > 9 {
             bail!("manifest entry has the wrong shape");
         }
         let path = parts[0].as_str().context("manifest path")?.to_string();
@@ -310,6 +323,8 @@ pub fn parse_page(data: &Value) -> Result<Option<Page>> {
                 .get(6)
                 .and_then(Value::as_u64)
                 .unwrap_or(crate::util::DEFAULT_CHUNK_SIZE as u64),
+            manifest_blob: parts.get(7).and_then(Value::as_str).unwrap_or_default().to_string(),
+            manifest_len: parts.get(8).and_then(Value::as_u64).unwrap_or(0) as u32,
         });
     }
     Ok(Some(Page {
@@ -337,6 +352,8 @@ mod tests {
             mtime,
             tag: tag.to_string(),
             chunk_size: crate::util::DEFAULT_CHUNK_SIZE as u64,
+            manifest_blob: String::new(),
+            manifest_len: 0,
         }
     }
 
@@ -352,6 +369,8 @@ mod tests {
                     hash: "bb".to_string(),
                     tag: "t1".to_string(),
                     chunk_size: 0,
+                    manifest_blob: String::new(),
+                    manifest_len: 0,
                 },
             )]),
             tombstones: HashMap::from([(
@@ -390,6 +409,8 @@ mod tests {
                 mtime: 1_700_000_000,
                 tag: "0123456789abcdef0123456789abcdef".to_string(),
                 chunk_size: 64 * 1024,
+                manifest_blob: String::new(),
+                manifest_len: 0,
             })
             .collect();
         let budget = crate::event::MAX_EVENT_BYTES - 30_000;

@@ -108,12 +108,13 @@ pub fn event_created_at(envelope: &Value) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn chunk_labels(tag: &str, chunk_hash: &str, file_hash: &str) -> Vec<String> {
+pub fn piece_labels(tag: &str, file_hash: &str, index: u32, blob_hash: &str) -> Vec<String> {
     vec![
         format!("machine:{}", tag),
-        "kind:chunk".to_string(),
-        format!("chunk:{}", chunk_hash),
+        "kind:piece".to_string(),
         format!("file:{}", file_hash),
+        format!("i:{}", index),
+        format!("bh:{}", blob_hash),
     ]
 }
 
@@ -151,11 +152,10 @@ pub fn dir_labels(tag: &str, kind: &str) -> Vec<String> {
     ]
 }
 
-/// Announce one chunk that was uploaded as a blob. The blob hash travels in
-/// the envelope's `blobs` array (so the relay claims it); this metadata names
-/// the chunk it holds.
+/// Announce one piece that was uploaded as a blob. Labels carry the piece
+/// index and blob hash for fast lookup; data stays encrypted.
 #[allow(clippy::too_many_arguments)]
-pub fn chunk_data(
+pub fn piece_data(
     tag: &str,
     path: &str,
     file_hash: &str,
@@ -164,12 +164,13 @@ pub fn chunk_data(
     index: u32,
     total: u32,
     chunk_hash: &str,
+    blob_hash: &str,
     chunk_size: u32,
     plaintext_len: u32,
 ) -> Value {
     json!({
-        "v": 2,
-        "k": "c",
+        "v": 3,
+        "k": "p",
         "t": tag,
         "p": path,
         "fh": file_hash,
@@ -178,6 +179,7 @@ pub fn chunk_data(
         "i": index,
         "n": total,
         "h": chunk_hash,
+        "bh": blob_hash,
         "cs": chunk_size,
         "z": plaintext_len,
     })
@@ -191,9 +193,11 @@ pub fn file_data(
     mtime: i64,
     total: u32,
     chunk_size: u32,
+    manifest_blob_hash: &str,
+    manifest_len: u32,
 ) -> Value {
     json!({
-        "v": 2,
+        "v": 3,
         "k": "f",
         "t": tag,
         "p": path,
@@ -202,6 +206,8 @@ pub fn file_data(
         "m": mtime,
         "n": total,
         "cs": chunk_size,
+        "mb": manifest_blob_hash,
+        "ml": manifest_len,
     })
 }
 
@@ -224,7 +230,7 @@ pub fn repair_data(
     chunk_size: u32,
 ) -> Value {
     let mut data = json!({
-        "v": 2,
+        "v": 3,
         "k": "r",
         "t": tag,
         "p": path,
@@ -284,9 +290,9 @@ mod tests {
     }
 
     #[test]
-    fn chunk_event_carries_no_payload() {
+    fn piece_event_is_small() {
         let signing = SigningKey::from_bytes(&[5u8; 32]);
-        let data = chunk_data(
+        let data = piece_data(
             "tag",
             "some/deep/path/file.bin",
             &"f".repeat(64),
@@ -295,6 +301,7 @@ mod tests {
             3,
             62,
             &"a".repeat(64),
+            &"b".repeat(64),
             64 * 1024,
             64 * 1024,
         );
@@ -304,13 +311,13 @@ mod tests {
             &signing,
             "ed25519:aa",
             data,
-            chunk_labels("tag", &"a".repeat(64), &"f".repeat(64)),
+            piece_labels("tag", &"f".repeat(64), 3, &blob_hash),
             vec![blob_hash.clone()],
             3600,
         )
         .unwrap();
         assert_eq!(envelope["blobs"][0], serde_json::json!(blob_hash));
         let size = serde_json::to_vec(&envelope).unwrap().len();
-        assert!(size < MAX_EVENT_BYTES / 10, "event was {} bytes", size);
+        assert!(size < MAX_EVENT_BYTES / 5, "event was {} bytes", size);
     }
 }

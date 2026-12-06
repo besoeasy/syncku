@@ -41,6 +41,12 @@ pub struct FileState {
     /// Chunk size this hash was computed with (0 = the old fixed 64 KB).
     #[serde(default)]
     pub chunk_size: u64,
+    /// Manifest blob hash for v3 piece transfer.
+    #[serde(default)]
+    pub manifest_blob: String,
+    /// Manifest plaintext length for container unwrap.
+    #[serde(default)]
+    pub manifest_len: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -49,7 +55,7 @@ pub struct Tombstone {
     pub tag: String,
 }
 
-/// A file whose file event arrived but whose chunks are not all available yet.
+/// A file whose file event arrived but whose pieces are not all available yet.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct PendingFile {
     pub hash: String,
@@ -74,6 +80,12 @@ pub struct PendingFile {
     /// Repair requests sent without new chunks arriving, for backoff.
     #[serde(default)]
     pub repair_attempts: u32,
+    /// Manifest blob hash for the piece map (v3 torrent-like transfer).
+    #[serde(default)]
+    pub manifest_blob: String,
+    /// Manifest plaintext length for container unwrap.
+    #[serde(default)]
+    pub manifest_len: u32,
 }
 
 /// A file whose delete event arrived but that could not be removed locally.
