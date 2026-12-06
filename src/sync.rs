@@ -944,31 +944,8 @@ impl SyncCtx {
                 continue;
             }
             let chunk_size = effective_chunk_size(p.chunk_size) as usize;
-            let now = util::now_secs();
-            let interval = if p.have.is_empty() {
-                repair_interval(p.repair_attempts)
-            } else {
-                REPAIR_ACTIVE
-            };
-            if now - p.last_repair_at >= interval {
-                let have: HashSet<u32> = p.have.iter().copied().collect();
-                let missing: Vec<u32> =
-                    (0..p.total).filter(|index| !have.contains(index)).collect();
-                if !missing.is_empty() {
-                    if let Err(e) = self.publish_repair(
-                        &path,
-                        &p.hash,
-                        &missing,
-                        p.target.as_deref(),
-                        chunk_size as u32,
-                    ) {
-                        warn!("repair request failed: {:#}", e);
-                    } else if let Some(entry) = self.state.pending.get_mut(&path) {
-                        entry.last_repair_at = now;
-                        entry.repair_attempts = entry.repair_attempts.saturating_add(1);
-                    }
-                }
-            }
+            // Download attempts are driven by per-piece backoff inside download_file();
+            // repair requests are emitted there only for blobs that are actually missing.
             match self.download_file(
                 &path, &p.hash, p.size, p.mtime, p.total, &p.have, &p.tag, chunk_size, &p.manifest_blob, p.manifest_len,
             ) {
@@ -1138,7 +1115,6 @@ impl SyncCtx {
         manifest_len: u32,
     ) -> Result<bool> {
         if !safe_event_path(path) { bail!("unsafe path in pending download: {}", path); }
-        let was_pending = self.state.pending.contains_key(path);
         let target = self.state.pending.get(path).and_then(|entry| entry.target.clone());
         let old_attempts = self.state.pending.get(path).map(|entry| entry.repair_attempts).unwrap_or(0);
 
@@ -1164,9 +1140,15 @@ impl SyncCtx {
 
         let mut missing_blob = false;
         let mut attempted: u32 = 0;
+        let mut backoff = self.state.pending.get(path).map(|p| p.piece_backoff.clone()).unwrap_or_default();
+        let now = util::now_secs();
         for piece in &manifest.pieces {
             let index = piece.i;
             if index >= total || received.get(index as usize).copied().unwrap_or(true) { continue; }
+            let key = index.to_string();
+            if let Some((_, next_retry_at)) = backoff.get(&key) {
+                if now < *next_retry_at { continue; }
+            }
             if attempted >= DOWNLOAD_BATCH { break; }
             attempted += 1;
             let blob_path = State::partial_dir(&self.folder).join(format!("{}.blob", piece.bh));
@@ -1174,7 +1156,10 @@ impl SyncCtx {
                 Ok(()) => {}
                 Err(e) if e.downcast_ref::<rabta::BlobGone>().is_some() => {
                     missing_blob = true;
-                    debug!("piece {} of {} missing on relay", index, path);
+                    let attempts = backoff.get(&key).map(|(a, _)| *a).unwrap_or(0).saturating_add(1);
+                    let delay = (10i64.saturating_mul(1i64 << attempts.min(5))).min(REPAIR_MAX);
+                    backoff.insert(key.clone(), (attempts, now + delay));
+                    debug!("piece {} of {} missing on relay (attempt {}, retry in {}s)", index, path, attempts, delay);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1185,6 +1170,9 @@ impl SyncCtx {
             let plaintext = crypto::decrypt_chunk(&self.signing.to_bytes(), &salt, &nonce, piece.ch.as_bytes(), &ciphertext)?;
             if crypto::sha256_hex(&plaintext) != piece.ch {
                 warn!("piece hash mismatch for {}:{}", file_hash, index);
+                let attempts = backoff.get(&key).map(|(a, _)| *a).unwrap_or(0).saturating_add(1);
+                let delay = (10i64.saturating_mul(1i64 << attempts.min(5))).min(REPAIR_MAX);
+                backoff.insert(key.clone(), (attempts, now + delay));
                 continue;
             }
             partial.seek(SeekFrom::Start(index as u64 * chunk_size as u64))?;
@@ -1192,6 +1180,7 @@ impl SyncCtx {
             received[index as usize] = true;
             received_count += 1;
             bar.set_position(bar.position() + plaintext.len() as u64);
+            backoff.remove(&key);
         }
 
         partial.flush()?;
@@ -1201,22 +1190,31 @@ impl SyncCtx {
 
         if received_count < total {
             let missing: Vec<u32> = received.iter().enumerate().filter(|(_, got)| !**got).map(|(i, _)| i as u32).collect();
-            warn!("{}: missing {} of {} pieces, will retry", path, missing.len(), total);
-            let should_request = !was_pending || missing_blob;
+            if received_count > entry_received {
+                info!("{}: got {}/{} pieces ({} missing)", path, received_count, total, missing.len());
+            } else {
+                debug!("{}: waiting for {}/{} pieces ({} missing)", path, received_count, total, missing.len());
+            }
+            // Request repair only when we actually saw missing blobs (not just batch pause),
+            // and respect the normal repair interval to avoid spamming.
+            let now2 = util::now_secs();
+            let last_repair_at_old = self.state.pending.get(path).map(|e| e.last_repair_at).unwrap_or(0);
+            let interval = if received_count == 0 { repair_interval(old_attempts) } else { REPAIR_ACTIVE };
+            let should_request = missing_blob && (now2 - last_repair_at_old >= interval);
             if should_request {
                 if let Err(e) = self.publish_repair(path, file_hash, &missing, target.as_deref(), chunk_size as u32) {
                     warn!("repair request failed: {:#}", e);
                 }
             }
             let have: Vec<u32> = received.iter().enumerate().filter(|(_, got)| **got).map(|(i, _)| i as u32).collect();
-            let last_repair_at = if should_request { util::now_secs() } else { self.state.pending.get(path).map(|e| e.last_repair_at).unwrap_or(0) };
-            let repair_attempts = if received_count > entry_received { 0 } else { old_attempts };
+            let last_repair_at = if should_request { now2 } else { last_repair_at_old };
+            let repair_attempts = if received_count > entry_received { 0 } else if should_request { old_attempts.saturating_add(1) } else { old_attempts };
             self.state.pending.insert(path.to_string(), PendingFile {
                 hash: file_hash.to_string(), size, mtime, total, have, tag: tag.to_string(), last_repair_at,
                 target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts,
                 manifest_blob: manifest_blob.to_string(),
                 manifest_len,
-                piece_backoff: std::collections::HashMap::new(),
+                piece_backoff: backoff,
             });
             return Ok(false);
         }
