@@ -89,6 +89,9 @@ pub struct PendingFile {
     /// Manifest plaintext length for container unwrap.
     #[serde(default)]
     pub manifest_len: u32,
+    /// Per-piece retry backoff: index -> (attempts, next_retry_at_unix).
+    #[serde(default)]
+    pub piece_backoff: HashMap<String, (u32, i64)>,
 }
 
 /// A file whose delete event arrived but that could not be removed locally.

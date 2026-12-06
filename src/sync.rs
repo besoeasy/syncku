@@ -1061,7 +1061,7 @@ impl SyncCtx {
         if local_path.exists() {
             if local_path.is_dir() {
                 if fs::remove_dir(&local_path).is_err() {
-                    self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob: manifest_blob.clone(), manifest_len });
+                    self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob: manifest_blob.clone(), manifest_len, piece_backoff: std::collections::HashMap::new() });
                     return Ok(());
                 }
             } else {
@@ -1095,7 +1095,7 @@ impl SyncCtx {
             Ok(_) => Ok(()),
             Err(e) => {
                 warn!("download {} failed: {:#}", path, e);
-                self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob, manifest_len });
+                self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob, manifest_len, piece_backoff: std::collections::HashMap::new() });
                 Ok(())
             }
         }
@@ -1216,6 +1216,7 @@ impl SyncCtx {
                 target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts,
                 manifest_blob: manifest_blob.to_string(),
                 manifest_len,
+                piece_backoff: std::collections::HashMap::new(),
             });
             return Ok(false);
         }
@@ -1526,6 +1527,7 @@ impl SyncCtx {
                             repair_attempts: 0,
                             manifest_blob: claim.manifest_blob.clone(),
                             manifest_len: claim.manifest_len,
+                            piece_backoff: std::collections::HashMap::new(),
                         },
                     );
                     changed = true;
