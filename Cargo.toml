@@ -1,6 +1,6 @@
 [package]
 name = "syncku"
-version = "0.0.4"
+version = "0.0.1"
 edition = "2021"
 description = "Uncensorable Syncthing alternative that uses 10 MB RAM"
 license = "MIT"
