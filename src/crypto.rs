@@ -219,6 +219,41 @@ pub fn decrypt_meta(seed: &[u8; 32], value: &Value) -> Result<Value> {
     Ok(serde_json::from_slice(&plaintext)?)
 }
 
+/// Encrypt raw bytes for event-carried piece payloads (single base64, no JSON nesting).
+pub fn encrypt_bytes(seed: &[u8; 32], plaintext: &[u8]) -> Result<Value> {
+    let key = derive_meta_key(seed)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).context("aes key")?;
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .map_err(|_| anyhow::anyhow!("payload encryption failed"))?;
+    Ok(json!({
+        "e": 2,
+        "n": BASE64.encode(nonce),
+        "d": BASE64.encode(ciphertext),
+    }))
+}
+
+pub fn decrypt_bytes(seed: &[u8; 32], value: &Value) -> Result<Vec<u8>> {
+    match value.get("e").and_then(Value::as_u64) {
+        Some(2) => {}
+        Some(version) => bail!("unsupported payload version {}", version),
+        None => bail!("missing payload version"),
+    }
+    let nonce_b64 = value.get("n").and_then(Value::as_str).context("payload missing nonce")?;
+    let data_b64 = value.get("d").and_then(Value::as_str).context("payload missing data")?;
+    let nonce = BASE64.decode(nonce_b64)?;
+    if nonce.len() != 12 { bail!("payload nonce has the wrong length"); }
+    let ciphertext = BASE64.decode(data_b64)?;
+    let key = derive_meta_key(seed)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).context("aes key")?;
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
+        .map_err(|_| anyhow::anyhow!("payload decryption failed"))?;
+    Ok(plaintext)
+}
+
 /// Wrap an encrypted chunk in the RABTA1 shape the relay expects. Padding to
 /// the 64-byte minimum is ignored on the way back.
 pub fn wrap_container(salt: &[u8; 16], nonce: &[u8; 12], ciphertext: &[u8]) -> Vec<u8> {
