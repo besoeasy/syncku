@@ -16,7 +16,9 @@ use crate::rabta::Rabta;
 use crate::state::{FileMeta, Pending, State};
 use crate::util::{self, DEFAULT_CHUNK_SIZE};
 
-const TICK_SECS: u64 = 300;
+const TICK_SECS: u64 = 1;
+const HEARTBEAT_SECS: i64 = 300;
+const BACKOFF_MAX_SECS: u64 = 300;
 
 pub struct SyncCtx {
     folder: PathBuf,
@@ -52,21 +54,33 @@ impl SyncCtx {
 
     pub fn run(&mut self) -> Result<()> {
         info!("syncku {} | tag {} | relay {}", self.folder.display(), self.machine.tag, self.cfg.relay_base());
+        let mut backoff = TICK_SECS;
+        let mut last_heartbeat: i64 = 0;
         loop {
             let t0 = Instant::now();
-            if let Err(e) = self.tick() { warn!("tick failed: {:#}", e); }
+            match self.tick(&mut last_heartbeat) {
+                Ok(()) => { backoff = TICK_SECS; }
+                Err(e) => {
+                    warn!("tick failed: {:#}", e);
+                    backoff = (backoff.saturating_mul(2)).min(BACKOFF_MAX_SECS);
+                }
+            }
             if let Err(e) = self.state.save(&self.folder) { warn!("state save failed: {:#}", e); }
             let elapsed = t0.elapsed();
-            let wait = Duration::from_secs(TICK_SECS).saturating_sub(elapsed);
-            info!("next tick in {}s", wait.as_secs());
+            let wait = Duration::from_secs(backoff).saturating_sub(elapsed);
+            debug!("next tick in {}s", wait.as_secs());
             thread::sleep(wait);
         }
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self, last_heartbeat: &mut i64) -> Result<()> {
         let local = self.scan_local()?;
-        self.publish_hello(&local)?;
-        self.publish_manifest(&local)?;
+        let now = util::now_secs();
+        if now - *last_heartbeat >= HEARTBEAT_SECS {
+            self.publish_hello(&local)?;
+            self.publish_manifest(&local)?;
+            *last_heartbeat = now;
+        }
         let (remote_files, requests) = self.pull_events()?;
         self.handle_requests(&requests, &local)?;
         self.plan_downloads(&remote_files)?;
