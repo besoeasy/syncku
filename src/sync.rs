@@ -954,11 +954,17 @@ impl SyncCtx {
             return Ok(());
         }
 
-        match self.download_file(path, file_hash, size, mtime, total, &[], tag, chunk_size) {
+        let (have, backoff, attempts, last_repair_at) = self.state.pending.get(path)
+            .filter(|p| p.hash == file_hash)
+            .map(|p| (p.have.clone(), p.piece_backoff.clone(), p.repair_attempts, p.last_repair_at))
+            .unwrap_or_default();
+        match self.download_file(path, file_hash, size, mtime, total, &have, tag, chunk_size) {
             Ok(_) => Ok(()),
             Err(e) => {
                 warn!("download {} failed: {:#}", path, e);
-                self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have: vec![], tag: tag.to_string(), last_repair_at: 0, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: 0, manifest_blob: String::new(), manifest_len: 0, piece_backoff: std::collections::HashMap::new() });
+                if self.state.pending.get(path).map(|p| p.hash.as_str()) != Some(file_hash) {
+                    self.state.pending.insert(path.to_string(), PendingFile { hash: file_hash.to_string(), size, mtime, total, have, tag: tag.to_string(), last_repair_at, target: None, chunk_size: chunk_size as u64, last_seen_at: 0, repair_attempts: attempts, manifest_blob: String::new(), manifest_len: 0, piece_backoff: backoff });
+                }
                 Ok(())
             }
         }
@@ -2131,13 +2137,10 @@ mod tests {
     }
 
     #[test]
-    fn chunk_size_is_most_of_the_relay_blob_limit() {
-        assert_eq!(chunk_size_for(23_383_166), 18_706_532);
-        assert_eq!(chunk_size_for(100_000), 80_000);
-        // Below the minimum chunk the relay's cap wins.
-        assert_eq!(chunk_size_for(60_000), 59_936);
-        assert_eq!(chunk_size_for(10_485), 10_421);
-        assert_eq!(chunk_size_for(u64::MAX), MAX_CHUNK);
+    fn chunk_size_is_fixed_for_event_only_transfer() {
+        assert_eq!(chunk_size_for(23_383_166), FIXED_CHUNK);
+        assert_eq!(chunk_size_for(10_000), FIXED_CHUNK);
+        assert_eq!(FIXED_CHUNK, 64 * 1024);
     }
 
     #[test]
