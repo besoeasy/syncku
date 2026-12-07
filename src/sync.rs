@@ -26,6 +26,12 @@ const DOWNLOAD_WORKERS_MAX: usize = 3;
 const GROW_AFTER_SECS: u64 = 60;
 // Pieces served per file per tick (split across serve workers).
 const SERVE_BATCH: u32 = 50;
+// Upper bounds for a repair request / response; keeps events small.
+const MAX_REPAIR: usize = 1024;
+const MAX_SERVE_REPAIR: usize = 256;
+// Repair request backoff: 30s, 60s, 2m, ... capped at 10m.
+const REPAIR_BASE: i64 = 30;
+const REPAIR_MAX: i64 = 600;
 
 pub struct SyncCtx {
     folder: PathBuf,
@@ -174,9 +180,10 @@ impl SyncCtx {
         Ok(())
     }
 
-    fn pull_events(&mut self) -> Result<(Vec<RemoteFile>, Vec<(String, String)>)> {
+    fn pull_events(&mut self) -> Result<(Vec<RemoteFile>, Vec<(String, String, Option<Vec<u32>>)>)> {
         let mut remote = Vec::new();
-        let mut requests: Vec<(String, String)> = Vec::new(); // (from, file_hash)
+        // (from, file_hash, explicit missing indexes for a repair request)
+        let mut requests: Vec<(String, String, Option<Vec<u32>>)> = Vec::new();
         let since = self.state.last_seen;
         let mut cursor: Option<String> = None;
         let mut seen: HashSet<String> = HashSet::new();
@@ -206,7 +213,14 @@ impl SyncCtx {
                     }
                     "req" => {
                         let fh = data.get("fh").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        if !fh.is_empty() { requests.push((tag.to_string(), fh)); }
+                        if !fh.is_empty() { requests.push((tag.to_string(), fh, None)); }
+                    }
+                    "repair" => {
+                        let fh = data.get("fh").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let miss: Vec<u32> = data.get("miss").and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+                            .unwrap_or_default();
+                        if !fh.is_empty() && !miss.is_empty() { requests.push((tag.to_string(), fh, Some(miss))); }
                     }
                     "hello" => { debug!("hello from {}", tag); }
                     _ => {}
@@ -239,7 +253,7 @@ impl SyncCtx {
                 }
             }
             if self.state.pending.contains_key(&r.path) { continue; }
-            self.state.pending.insert(r.path.clone(), Pending { path: r.path.clone(), size: r.size, mtime: r.mtime, hash: r.hash.clone(), total: r.total, chunk_size: r.chunk_size, have: vec![], next_retry_at: 0, last_piece_at: 0 });
+            self.state.pending.insert(r.path.clone(), Pending { path: r.path.clone(), size: r.size, mtime: r.mtime, hash: r.hash.clone(), total: r.total, chunk_size: r.chunk_size, have: vec![], next_retry_at: 0, last_piece_at: 0, repair_attempts: 0 });
             info!("queued {} ({} bytes)", r.path, r.size);
         }
         Ok(())
@@ -283,18 +297,55 @@ impl SyncCtx {
         for (p, res) in outcomes {
             match res {
                 Ok((got, newest)) => {
+                    let progressed = got.len() > p.have.len();
                     if let Some(entry) = self.state.pending.get_mut(&p.path) {
                         entry.have = got.clone();
                         entry.last_piece_at = entry.last_piece_at.max(newest);
+                        if progressed {
+                            entry.repair_attempts = 0;
+                            entry.next_retry_at = 0;
+                        }
                     }
                     if got.len() as u32 == p.total {
                         self.finalize_download(&p)?;
                     } else {
                         info!("{}: {}/{} pieces", p.path, got.len(), p.total);
+                        self.request_missing(&p, &got)?;
                     }
                 }
                 Err(e) => warn!("download {}: {:#}", p.path, e),
             }
+        }
+        Ok(())
+    }
+
+    /// Ask peers to re-publish pieces that are still missing, with
+    /// exponential backoff so a very large file (or a peer that went
+    /// away) does not flood the relay. Any node holding the file answers.
+    fn request_missing(&mut self, p: &Pending, got: &[u32]) -> Result<()> {
+        let now = util::now_secs();
+        let (attempts, next_retry_at) = match self.state.pending.get(&p.path) {
+            Some(entry) => (entry.repair_attempts, entry.next_retry_at),
+            None => return Ok(()),
+        };
+        if now < next_retry_at { return Ok(()); }
+        let have: HashSet<u32> = got.iter().copied().collect();
+        let missing: Vec<u32> = (0..p.total).filter(|i| !have.contains(i)).take(MAX_REPAIR).collect();
+        if missing.is_empty() { return Ok(()); }
+        let data = serde_json::json!({"v":1,"k":"repair","t":self.machine.tag,"fh":p.hash,"p":p.path,"miss":missing});
+        let labels = vec![format!("machine:{}", self.machine.tag), "meta".into(), "kind:repair".into(), format!("file:{}", p.hash)];
+        let env = event::make_envelope(&self.signing, &self.cfg.owner(), data, labels)?;
+        self.rabta.publish(&env)?;
+        let attempts = attempts.saturating_add(1);
+        let backoff = repair_backoff(attempts);
+        if let Some(entry) = self.state.pending.get_mut(&p.path) {
+            entry.repair_attempts = attempts;
+            entry.next_retry_at = now + backoff;
+        }
+        if attempts >= 5 {
+            warn!("{}: {} pieces still missing after {} requests; retrying in {}s (is the peer online?)", p.path, missing.len(), attempts, backoff);
+        } else {
+            info!("requested {} missing pieces again for {} (attempt {}, retry in {}s)", missing.len(), p.path, attempts, backoff);
         }
         Ok(())
     }
@@ -316,18 +367,33 @@ impl SyncCtx {
     /// Serve up to SERVE_BATCH pieces per requested file, rotating the start
     /// offset so every piece is eventually published. Batches are split over
     /// serve workers, each publishing its own pieces concurrently.
-    fn handle_requests(&mut self, requests: &[(String, String)], local: &BTreeMap<String, FileMeta>) -> Result<()> {
+    fn handle_requests(&mut self, requests: &[(String, String, Option<Vec<u32>>)], local: &BTreeMap<String, FileMeta>) -> Result<()> {
         let mut by_hash: HashMap<String, String> = HashMap::new();
         for (path, m) in local { by_hash.insert(m.hash.clone(), path.clone()); }
-        for (_from, fh) in requests {
+        for (_from, fh, explicit) in requests {
             let Some(path) = by_hash.get(fh).cloned() else { continue };
             let Some(m) = local.get(&path).cloned() else { continue };
             let local_path = self.folder.join(&path);
             if !local_path.is_file() { continue; }
             if m.total == 0 { continue; }
             let start = *self.serve_offset.get(fh).unwrap_or(&0) % m.total;
-            let count = SERVE_BATCH.min(m.total);
-            let indexes: Vec<u32> = (0..count).map(|j| (start + j) % m.total).collect();
+            let indexes: Vec<u32> = match explicit {
+                // A repair names exactly what the peer is missing: serve
+                // those first, deduplicated and bounded.
+                Some(miss) => {
+                    let mut seen = HashSet::new();
+                    miss.iter().copied()
+                        .filter(|i| *i < m.total)
+                        .filter(|i| seen.insert(*i))
+                        .take(MAX_SERVE_REPAIR)
+                        .collect()
+                }
+                None => {
+                    let count = SERVE_BATCH.min(m.total);
+                    (0..count).map(|j| (start + j) % m.total).collect()
+                }
+            };
+            if indexes.is_empty() { continue; }
             let workers = self.serve_workers.min(indexes.len()).max(1);
             let per = indexes.len().div_ceil(workers);
 
@@ -357,9 +423,11 @@ impl SyncCtx {
                     Err(e) => warn!("serve {}: {:#}", path, e),
                 }
             }
-            let idx = (start as usize + sent as usize) % m.total as usize;
-            self.serve_offset.insert(fh.clone(), idx as u32);
-            info!("served {} pieces for {} (offset {})", sent, path, idx);
+            if explicit.is_none() {
+                let idx = (start as usize + sent as usize) % m.total as usize;
+                self.serve_offset.insert(fh.clone(), idx as u32);
+            }
+            info!("served {} pieces for {}", sent, path);
         }
         Ok(())
     }
@@ -450,6 +518,10 @@ fn fetch_pieces(
     }
     f.flush()?;
     Ok((got, newest))
+}
+
+fn repair_backoff(attempts: u32) -> i64 {
+    REPAIR_BASE.saturating_mul(1i64 << attempts.min(5)).min(REPAIR_MAX)
 }
 
 fn encode_piece_payload(index: u32, total: u32, plain_len: u32, chunk_hash: &[u8; 32], chunk: &[u8]) -> Vec<u8> {

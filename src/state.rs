@@ -34,6 +34,8 @@ pub struct Pending {
     /// Newest piece-event timestamp already examined, so each fetch only
     /// reads events newer than the last one instead of rescanning history.
     #[serde(default)] pub last_piece_at: i64,
+    /// Repair requests sent without progress, for exponential backoff.
+    #[serde(default)] pub repair_attempts: u32,
 }
 
 impl State {
