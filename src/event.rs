@@ -66,3 +66,35 @@ pub fn created_at(envelope: &Value) -> i64 { envelope.get("created_at").and_then
 pub fn labels(envelope: &Value) -> Vec<String> {
     envelope.get("labels").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn max_piece_event_fits_the_relay_limit() {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let chunk = vec![9u8; crate::util::DEFAULT_CHUNK_SIZE];
+        let hash = crate::crypto::sha256(&chunk);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&40031u32.to_be_bytes());
+        payload.extend_from_slice(&40032u32.to_be_bytes());
+        payload.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&hash);
+        payload.extend_from_slice(&chunk);
+        let sealed = crate::crypto::encrypt_bytes(&signing.to_bytes(), &payload).unwrap();
+        let labels = vec![
+            "machine:0123456789abcdef0123456789abcdef".to_string(),
+            "kind:piece".to_string(),
+            format!("file:{}", "f".repeat(64)),
+            "i:40031".to_string(),
+            "n:40032".to_string(),
+        ];
+        let owner = format!("ed25519:{}", "a".repeat(64));
+        let env = make_envelope_raw(&signing, &owner, sealed, labels).unwrap();
+        let size = serde_json::to_vec(&env).unwrap().len();
+        println!("piece envelope = {size} bytes (limit {MAX_EVENT_BYTES})");
+        assert!(size <= MAX_EVENT_BYTES - 1500, "too close to the limit: {size}");
+    }
+}

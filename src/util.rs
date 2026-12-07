@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+pub const DEFAULT_CHUNK_SIZE: usize = 71 * 1024;
 
 pub fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
