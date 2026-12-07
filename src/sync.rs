@@ -235,7 +235,6 @@ impl SyncCtx {
                 warn!("state save failed: {:#}", e);
             }
             let wait = Duration::from_secs(backoff).saturating_sub(t0.elapsed());
-            debug!("next tick in {}s", wait.as_secs());
             thread::sleep(wait);
         }
     }
@@ -480,7 +479,6 @@ impl SyncCtx {
             for bits in to_walk {
                 if bits.len() <= 256 && queue.len() < 4096 { queue.insert(bits); }
             }
-            debug!("dissect queue for {}: {} pending", tag, queue.len());
         }
         if !meta_paths.is_empty() {
             let want = self.meta_want.entry(tag.to_string()).or_default();
@@ -531,7 +529,6 @@ impl SyncCtx {
             if !batch.is_empty() { batches.push((tag.clone(), batch)); }
         }
         for (_tag, batch) in batches {
-            debug!("sending tree_req for {} node(s): {:?}", batch.len(), batch.iter().take(4).map(|b| b.chars().take(24).collect::<String>()).collect::<Vec<_>>());
             self.publish_tree_req(&batch)?;
         }
         Ok(())
@@ -550,7 +547,6 @@ impl SyncCtx {
             if !batch.is_empty() { batches.push(batch); }
         }
         for batch in batches {
-            debug!("sending meta_req for {} path(s)", batch.len());
             self.publish_meta_req(&batch)?;
         }
         Ok(())
