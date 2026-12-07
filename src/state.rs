@@ -31,6 +31,9 @@ pub struct Pending {
     pub chunk_size: u32,
     #[serde(default)] pub have: Vec<u32>,
     #[serde(default)] pub next_retry_at: i64,
+    /// Newest piece-event timestamp already examined, so each fetch only
+    /// reads events newer than the last one instead of rescanning history.
+    #[serde(default)] pub last_piece_at: i64,
 }
 
 impl State {

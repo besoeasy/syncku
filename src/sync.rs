@@ -239,7 +239,7 @@ impl SyncCtx {
                 }
             }
             if self.state.pending.contains_key(&r.path) { continue; }
-            self.state.pending.insert(r.path.clone(), Pending { path: r.path.clone(), size: r.size, mtime: r.mtime, hash: r.hash.clone(), total: r.total, chunk_size: r.chunk_size, have: vec![], next_retry_at: 0 });
+            self.state.pending.insert(r.path.clone(), Pending { path: r.path.clone(), size: r.size, mtime: r.mtime, hash: r.hash.clone(), total: r.total, chunk_size: r.chunk_size, have: vec![], next_retry_at: 0, last_piece_at: 0 });
             info!("queued {} ({} bytes)", r.path, r.size);
         }
         Ok(())
@@ -265,7 +265,7 @@ impl SyncCtx {
             debug!("requested pieces for {} ({} missing)", p.path, missing);
         }
 
-        let outcomes: Vec<(Pending, Result<Vec<u32>>)> = thread::scope(|scope| {
+        let outcomes: Vec<(Pending, Result<(Vec<u32>, i64)>)> = thread::scope(|scope| {
             let mut handles = Vec::new();
             for p in items {
                 let folder = self.folder.clone();
@@ -282,8 +282,11 @@ impl SyncCtx {
 
         for (p, res) in outcomes {
             match res {
-                Ok(got) => {
-                    if let Some(entry) = self.state.pending.get_mut(&p.path) { entry.have = got.clone(); }
+                Ok((got, newest)) => {
+                    if let Some(entry) = self.state.pending.get_mut(&p.path) {
+                        entry.have = got.clone();
+                        entry.last_piece_at = entry.last_piece_at.max(newest);
+                    }
                     if got.len() as u32 == p.total {
                         self.finalize_download(&p)?;
                     } else {
@@ -406,10 +409,15 @@ fn fetch_pieces(
     signing: &SigningKey,
     verifying: &VerifyingKey,
     p: &Pending,
-) -> Result<Vec<u32>> {
+) -> Result<(Vec<u32>, i64)> {
     let mut got = p.have.clone();
     let mut got_set: HashSet<u32> = got.iter().copied().collect();
-    if got.len() as u32 == p.total { return Ok(got); }
+    if got.len() as u32 == p.total { return Ok((got, p.last_piece_at)); }
+    // The relay lists newest first, so start at the newest page and only
+    // read events newer than the last fetch: a fresh transfer completes in
+    // a few pages instead of rescanning the whole file history every tick.
+    let since = if p.last_piece_at > 0 { p.last_piece_at.saturating_sub(1) } else { 0 };
+    let mut newest = p.last_piece_at;
     let partial = State::partial_dir(folder).join(format!("{}.part", p.hash));
     util::ensure_parent(&partial)?;
     let mut f = fs::OpenOptions::new().create(true).read(true).write(true).open(&partial)?;
@@ -417,8 +425,10 @@ fn fetch_pieces(
     let mut cursor: Option<String> = None;
     let mut seen_cursors: HashSet<String> = HashSet::new();
     loop {
-        let (events, next) = rabta.list_page(0, 100, Some(&format!("file:{}", p.hash)), cursor.as_deref())?;
+        let (events, next) = rabta.list_page(since, 100, Some(&format!("file:{}", p.hash)), cursor.as_deref())?;
         for env in events {
+            let created = event::created_at(&env);
+            if created > newest { newest = created; }
             let lbls = event::labels(&env);
             if !lbls.iter().any(|l| l == "kind:piece") { continue; }
             if event::verify(&env, verifying).is_err() { continue; }
@@ -439,7 +449,7 @@ fn fetch_pieces(
         }
     }
     f.flush()?;
-    Ok(got)
+    Ok((got, newest))
 }
 
 fn encode_piece_payload(index: u32, total: u32, plain_len: u32, chunk_hash: &[u8; 32], chunk: &[u8]) -> Vec<u8> {
