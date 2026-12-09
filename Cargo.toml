@@ -1,10 +1,9 @@
 [package]
 name = "syncku"
-version = "0.0.2"
+version = "0.1.0"
 edition = "2021"
-description = "Uncensorable Syncthing alternative that uses 10 MB RAM"
+description = "Folder sync over direct peer connections, with Rabta relay fallback"
 license = "MIT"
-repository = "https://github.com/besoeasy/syncku"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -13,6 +12,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 env_logger = "0.11"
+fs2 = "0.4"
 hex = "0.4"
 hkdf = "0.12"
 log = "0.4"
@@ -20,12 +20,12 @@ rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+socket2 = "0.5"
 ureq = "2"
 urlencoding = "2"
-walkdir = "2"
 
-# The profile that 'dist' will build with
-[profile.dist]
-inherits = "release"
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
 lto = "thin"
-
