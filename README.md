@@ -86,7 +86,7 @@ Options
 | `listen` | Direct-connection listener (default port 22000, TCP+UDP). `0.0.0.0:0` = any free port; `off` = relay only. |
 | `peers` | Manual direct endpoints (`ip:port` / `host:port`) tried for every peer, e.g. a VPS or VPN address. |
 | `stun_servers` | STUN servers used to learn our public address. Set `[]` to disable. |
-| `port_mapping` | Try NAT-PMP mapping of the listen port on the router. |
+| `port_mapping` | Try NAT-PMP then UPnP mapping of the listen port on the router. |
 | `direct_tcp` | Set `false` for UDP-only direct transport (hole-punched). |
 | `idle_timeout_secs` | Exit after this many seconds without activity; `0` runs forever. |
 | `log_level` | `error`, `warn`, `info`, `debug`, `trace`. `-v`/`-q` override it. |
@@ -104,11 +104,13 @@ Options
 
 1. **Discovery.** Each machine listens on a direct TCP port (default 22000)
    and gathers *candidates*: all interface addresses (LAN/VPN), manual
-   `peers`, a NAT-PMP router mapping for its port, and its public
+   `peers`, a NAT-PMP/UPnP router mapping for its port, and its public
    server-reflexive address learned via STUN from the same UDP socket used
    for punching. Candidates are exchanged inside encrypted relay `hello`
    events — the relay is the signaling channel, so no separate discovery
-   server exists — and by authenticated UDP broadcast on the LAN.
+   server exists — and by authenticated UDP broadcast/multicast on the LAN
+   (IPv4 + IPv6). A dual-stack listen (`[::]:22000`) advertises both
+   families.
 2. **Persistent direct sessions.** Conversations run over long-lived,
    multiplexed TCP sessions (whoever can dial establishes one; requests then
    flow both ways over it, so a public peer can pull from a machine behind
@@ -180,9 +182,8 @@ Options
 ## Limitations
 
 - Direct connections need a routable path (same LAN, VPN, port forward,
-  NAT-PMP mapping, or a successful UDP hole punch). Symmetric NATs can
-  defeat punching; syncku then uses the relay — by design. Discovery and
-  punching are IPv4 today.
+  NAT-PMP/UPnP mapping, or a successful UDP hole punch). Symmetric NATs can
+  defeat punching; syncku then uses the relay — by design.
 - A peer must be online at transfer time; the relay is lossy transport, not
   storage. Metadata events eventually expire, but manifests re-announce
   state, so a returning machine reconciles as soon as any holder is online.

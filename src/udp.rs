@@ -639,7 +639,12 @@ pub(crate) fn stun_query(
     pending: &Arc<Mutex<HashMap<String, std::sync::mpsc::SyncSender<Vec<u8>>>>>,
     server: &str,
 ) -> Option<SocketAddr> {
-    let addr = server.to_socket_addrs().ok()?.next()?;
+    let local_is_v6 = socket
+        .local_addr()
+        .map(|a| a.ip().is_ipv6())
+        .unwrap_or(false);
+    let mut resolved = server.to_socket_addrs().ok()?;
+    let addr = resolved.find(|a| a.is_ipv6() == local_is_v6)?;
     let tid = rand_bytes(12);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
     pending.lock().unwrap().insert(hex::encode(&tid), tx);
