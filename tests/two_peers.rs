@@ -120,6 +120,19 @@ fn make_peer(
     shared: Option<Config>,
     listen: &str,
 ) -> Peer {
+    make_peer_ex(root, name, relay, tag_seed, shared, listen, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_peer_ex(
+    root: &Path,
+    name: &str,
+    relay: &Arc<dyn Relay>,
+    tag_seed: u32,
+    shared: Option<Config>,
+    listen: &str,
+    direct_tcp: bool,
+) -> Peer {
     init_log();
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -131,6 +144,9 @@ fn make_peer(
         None => ensure_config(&dir).unwrap().0,
     };
     cfg.listen = listen.to_string();
+    cfg.direct_tcp = direct_tcp;
+    cfg.port_mapping = false;
+    cfg.stun_servers = Vec::new();
     let machine = Machine {
         tag: format!("{tag_seed:032x}"),
     };
@@ -159,12 +175,14 @@ fn write_file(dir: &Path, rel: &str, content: &[u8], mtime: i64) {
 }
 
 fn run_until<F: Fn() -> bool>(a: &mut Peer, b: &mut Peer, pred: F, what: &str) {
-    for _ in 0..80 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while std::time::Instant::now() < deadline {
         a.ctx.tick().unwrap();
         b.ctx.tick().unwrap();
         if pred() {
             return;
         }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!("timed out waiting for: {what}");
 }
@@ -385,6 +403,50 @@ fn ignored_files_are_not_synced() {
     assert!(
         !b.dir.join("secret.log").exists(),
         "ignored file leaked to peer"
+    );
+}
+
+#[test]
+fn udp_hole_punched_transfer_when_tcp_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::default();
+    let relay: Arc<dyn Relay> = Arc::new(fake.clone());
+    let mut a = make_peer_ex(tmp.path(), "a", &relay, 21, None, "127.0.0.1:0", false);
+    let mut b = make_peer_ex(
+        tmp.path(),
+        "b",
+        &relay,
+        22,
+        Some(a.cfg.clone()),
+        "127.0.0.1:0",
+        false,
+    );
+
+    let content: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+    write_file(&a.dir, "big.bin", &content, BASE + 800);
+
+    let expected = content.clone();
+    let bdir = b.dir.clone();
+    run_until(
+        &mut a,
+        &mut b,
+        || {
+            read(&bdir, "big.bin")
+                .map(|c| c == expected)
+                .unwrap_or(false)
+        },
+        "UDP hole-punched sync of 200KB file",
+    );
+
+    assert_eq!(
+        fake.label_count("kind:piece"),
+        0,
+        "pieces should have gone over punched UDP, not the relay"
+    );
+    assert_eq!(fake.label_count("kind:piece_req"), 0);
+    assert!(
+        fake.label_count("kind:offer") >= 1,
+        "expected at least one relay-coordinated hole-punch offer"
     );
 }
 

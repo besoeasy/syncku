@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, Machine};
-use crate::direct::{DirectServer, ServeInfo, Snapshot};
+use crate::direct::{
+    DirectServer, ServeInfo, SessionRegistry, Snapshot, TcpSession, UdpSession, UdpSessionRegistry,
+};
 use crate::event;
 use crate::ignore::Ignore;
 use crate::manifest::{self, FileEntry, Hello, Manifest, ManifestPage, Tomb};
@@ -41,6 +43,28 @@ pub(crate) struct EndpointInfo {
     pub(crate) addr: String,
     pub(crate) last_seen: Instant,
     pub(crate) retry_after: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PunchSchedule {
+    pub(crate) win: i64,
+    pub(crate) addrs: Vec<String>,
+    pub(crate) attempted: bool,
+    pub(crate) attempted_at: Option<Instant>,
+}
+
+#[derive(Deserialize)]
+struct OfferMsg {
+    #[serde(rename = "to")]
+    to: String,
+    #[serde(rename = "addrs", default)]
+    addrs: Vec<String>,
+    #[serde(rename = "win", default)]
+    win: i64,
+    #[serde(rename = "nonce", default)]
+    nonce: String,
+    #[serde(rename = "ack", default)]
+    ack: bool,
 }
 
 #[derive(Deserialize)]
@@ -71,8 +95,14 @@ pub struct SyncCtx {
     pub(crate) peer_roots: HashMap<String, String>,
     pub(crate) peer_manifests: HashMap<String, Manifest>,
     pub(crate) seen_ids: HashSet<String>,
-    pub(crate) endpoints: HashMap<String, EndpointInfo>,
+    pub(crate) endpoints: HashMap<String, Vec<EndpointInfo>>,
+    pub(crate) udp_endpoints: HashMap<String, Vec<EndpointInfo>>,
     pub(crate) last_direct_poll: HashMap<String, Instant>,
+    pub(crate) sessions: SessionRegistry,
+    pub(crate) udp_sessions: UdpSessionRegistry,
+    pub(crate) offers_seen: HashSet<String>,
+    pub(crate) last_offer: HashMap<String, Instant>,
+    pub(crate) pending_punches: HashMap<String, PunchSchedule>,
     pub(crate) direct_snapshot: Arc<Mutex<Snapshot>>,
     pub(crate) _direct_server: DirectServer,
     pub(crate) advertised_addr: Option<String>,
@@ -122,15 +152,21 @@ impl SyncCtx {
             root: manifest::empty_root().unwrap_or_default(),
             ..Default::default()
         }));
+        let sessions: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let direct_server = DirectServer::start(
             &cfg.owner(),
             &machine.tag,
             &signing,
             &cfg.listen,
             &cfg.relay_base(),
+            cfg.port_mapping,
+            &cfg.stun_servers,
+            cfg.direct_tcp,
+            sessions.clone(),
             snapshot.clone(),
         );
         let advertised_addr = direct_server.advertised.clone();
+        let udp_sessions = direct_server.udp_sessions.clone();
         Ok(Self {
             folder,
             cfg,
@@ -152,7 +188,13 @@ impl SyncCtx {
             peer_manifests: HashMap::new(),
             seen_ids: HashSet::new(),
             endpoints: HashMap::new(),
+            udp_endpoints: HashMap::new(),
             last_direct_poll: HashMap::new(),
+            sessions,
+            udp_sessions,
+            offers_seen: HashSet::new(),
+            last_offer: HashMap::new(),
+            pending_punches: HashMap::new(),
             direct_snapshot: snapshot,
             _direct_server: direct_server,
             advertised_addr,
@@ -354,6 +396,7 @@ impl SyncCtx {
             self.insert_endpoint(&tag, &addr);
         }
         self.direct_poll(&root);
+        self.process_due_punches();
 
         let piece_reqs = match self.pull_events(&root) {
             Ok(r) => r,
@@ -425,7 +468,8 @@ impl SyncCtx {
             tag: self.machine.tag.clone(),
             root: root.to_string(),
             files,
-            addr: self.advertised_addr.clone(),
+            addrs: self._direct_server.candidates(),
+            udp_addrs: self._direct_server.udp_candidates(),
         };
         self.publish_meta(
             serde_json::to_value(&hello)?,
@@ -433,6 +477,30 @@ impl SyncCtx {
                 format!("machine:{}", self.machine.tag),
                 "meta".into(),
                 "kind:hello".into(),
+            ],
+            event::TTL_META,
+        )
+    }
+
+    /// Relay-coordinated hole-punch offer: tells `to` our UDP candidates and
+    /// the shared attempt window (`win`, unix seconds). The ack form carries
+    /// the receiver's candidates back under the same nonce/window.
+    pub(crate) fn publish_offer(
+        &self,
+        to: &str,
+        addrs: &[String],
+        win: i64,
+        nonce: &str,
+        ack: bool,
+    ) -> Result<()> {
+        let data = json!({"v":1,"k":"offer","t":self.machine.tag,"to":to,"addrs":addrs,"win":win,"nonce":nonce,"ack":ack});
+        self.publish_meta(
+            data,
+            vec![
+                format!("machine:{}", self.machine.tag),
+                "meta".into(),
+                "kind:offer".into(),
+                format!("to:{to}"),
             ],
             event::TTL_META,
         )
@@ -468,6 +536,56 @@ impl SyncCtx {
 
     // ------------------------------------------------------------------ pull
 
+    fn upsert_endpoint(map: &mut HashMap<String, Vec<EndpointInfo>>, tag: &str, addr: &str) {
+        let list = map.entry(tag.to_string()).or_default();
+        // A *changed* address deserves a fresh try; only keep the failure
+        // cooldown when the address is the same one that just failed.
+        if let Some(e) = list.iter_mut().find(|e| e.addr == addr) {
+            e.last_seen = Instant::now();
+        } else {
+            list.push(EndpointInfo {
+                addr: addr.to_string(),
+                last_seen: Instant::now(),
+                retry_after: Instant::now(),
+            });
+        }
+    }
+
+    pub(crate) fn existing_udp_session(&self, key: &str) -> Option<Arc<UdpSession>> {
+        self.udp_sessions.lock().unwrap().get(key).cloned()
+    }
+
+    pub(crate) fn existing_session(&self, key: &str) -> Option<Arc<TcpSession>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|s| !s.is_closed())
+            .cloned()
+    }
+
+    /// Return the live persistent session for `key`, dialing `endpoint` and
+    /// registering it under `key` if none exists yet.
+    pub(crate) fn get_tcp_session(
+        &mut self,
+        key: &str,
+        endpoint: &str,
+    ) -> anyhow::Result<Arc<TcpSession>> {
+        if let Some(s) = self.existing_session(key) {
+            return Ok(s);
+        }
+        let s = crate::direct::connect_session(
+            endpoint,
+            &self.cfg.owner(),
+            &self.machine.tag,
+            &self.seed,
+            &self.sessions,
+            self.direct_snapshot.clone(),
+        )?;
+        s.register(key.to_string());
+        Ok(s)
+    }
+
     pub(crate) fn insert_endpoint(&mut self, tag: &str, addr: &str) {
         if tag == self.machine.tag {
             return;
@@ -475,57 +593,110 @@ impl SyncCtx {
         if addr.parse::<std::net::SocketAddr>().is_err() {
             return;
         }
-        // A *changed* address deserves a fresh try; only keep the failure
-        // cooldown when the address is the same one that just failed.
-        let retry_after = match self.endpoints.get(tag) {
-            Some(e) if e.addr == addr => e.retry_after,
-            _ => Instant::now(),
-        };
-        self.endpoints.insert(
-            tag.to_string(),
-            EndpointInfo {
-                addr: addr.to_string(),
-                last_seen: Instant::now(),
-                retry_after,
-            },
-        );
+        Self::upsert_endpoint(&mut self.endpoints, tag, addr);
     }
 
-    pub(crate) fn mark_endpoint_failure(&mut self, tag: &str, cooldown_secs: u64) {
-        if let Some(e) = self.endpoints.get_mut(tag) {
-            e.retry_after = Instant::now() + Duration::from_secs(cooldown_secs);
+    pub(crate) fn insert_udp_endpoint(&mut self, tag: &str, addr: &str) {
+        if tag == self.machine.tag {
+            return;
+        }
+        if addr.parse::<std::net::SocketAddr>().is_err() {
+            return;
+        }
+        Self::upsert_endpoint(&mut self.udp_endpoints, tag, addr);
+    }
+
+    pub(crate) fn mark_endpoint_failure(
+        &mut self,
+        udp: bool,
+        tag: &str,
+        addr: &str,
+        cooldown_secs: u64,
+    ) {
+        let map = if udp {
+            &mut self.udp_endpoints
+        } else {
+            &mut self.endpoints
+        };
+        if let Some(list) = map.get_mut(tag) {
+            for e in list.iter_mut().filter(|e| e.addr == addr) {
+                e.retry_after = Instant::now() + Duration::from_secs(cooldown_secs);
+            }
+        }
+    }
+
+    pub(crate) fn touch_endpoint(&mut self, udp: bool, tag: &str, addr: &str) {
+        let map = if udp {
+            &mut self.udp_endpoints
+        } else {
+            &mut self.endpoints
+        };
+        if let Some(list) = map.get_mut(tag) {
+            for e in list.iter_mut().filter(|e| e.addr == addr) {
+                e.retry_after = Instant::now();
+                e.last_seen = Instant::now();
+            }
+        }
+    }
+
+    pub(crate) fn endpoint_addrs(&self, udp: bool, tag: &str) -> Vec<String> {
+        let map = if udp {
+            &self.udp_endpoints
+        } else {
+            &self.endpoints
+        };
+        map.get(tag)
+            .map(|list| {
+                list.iter()
+                    .filter(|e| e.retry_after <= Instant::now())
+                    .map(|e| e.addr.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn remove_endpoint_addr(&mut self, tag: &str, addr: &str) {
+        if let Some(list) = self.endpoints.get_mut(tag) {
+            list.retain(|e| e.addr != addr);
         }
     }
 
     /// Fetch a peer's manifest: direct connection first when we know an
     /// endpoint for it, relay pages otherwise.
     fn fetch_manifest_for_peer(&mut self, tag: &str, root: &str) -> Result<()> {
-        let endpoint = self
-            .endpoints
-            .get(tag)
-            .filter(|e| e.retry_after <= Instant::now())
-            .map(|e| e.addr.clone());
-        if let Some(ep) = endpoint {
-            match crate::direct::fetch_manifest(
-                &ep,
-                &self.cfg.owner(),
-                &self.machine.tag,
-                &self.seed,
-                root,
-            ) {
+        // Known endpoints for this peer, then manual peers (root verification
+        // in fetch_manifest rejects a manifest from the wrong machine).
+        let mut candidates = self.endpoint_addrs(false, tag);
+        for ep in &self.cfg.peers {
+            if !candidates.contains(ep) {
+                candidates.push(ep.clone());
+            }
+        }
+        // A live session for this peer beats dialing any endpoint.
+        if let Some(session) = self.existing_session(tag) {
+            candidates.insert(0, session.endpoint().to_string());
+        }
+        for ep in candidates {
+            let session = match self.get_tcp_session(tag, &ep) {
+                Ok(s) => s,
+                Err(e) => {
+                    debug!("direct dial to {tag} ({ep}) failed ({e:#}); trying next");
+                    self.mark_endpoint_failure(false, tag, &ep, 30);
+                    continue;
+                }
+            };
+            match crate::direct::manifest_session(&session, root) {
                 Ok(m) => {
                     info!("manifest from {} over direct connection", tag);
                     self.peer_manifests.insert(tag.to_string(), m);
-                    if let Some(e) = self.endpoints.get_mut(tag) {
-                        e.retry_after = Instant::now();
-                        e.last_seen = Instant::now();
-                    }
+                    self.insert_endpoint(tag, &ep);
+                    self.touch_endpoint(false, tag, &ep);
                     self.mark_activity();
                     return Ok(());
                 }
                 Err(e) => {
-                    debug!("direct manifest from {tag} failed ({e:#}); trying relay");
-                    self.mark_endpoint_failure(tag, 30);
+                    debug!("direct manifest from {tag} ({ep}) failed ({e:#}); trying next");
+                    self.mark_endpoint_failure(false, tag, &ep, 30);
                 }
             }
         }
@@ -571,6 +742,32 @@ impl SyncCtx {
     /// Periodically ping known direct endpoints; fetch changed manifests
     /// straight from the peer instead of waiting for relay pages.
     fn direct_poll(&mut self, own_root: &str) {
+        // Manual peers: ping to learn which machine is there, then treat the
+        // endpoint as a known candidate for that tag.
+        for ep in self.cfg.peers.clone() {
+            let key = format!("manual:{ep}");
+            let due = self
+                .last_direct_poll
+                .get(&key)
+                .map(|t| t.elapsed() >= Duration::from_secs(DIRECT_POLL_SECS))
+                .unwrap_or(true);
+            if !due {
+                continue;
+            }
+            self.last_direct_poll.insert(key, Instant::now());
+            let pinged = self
+                .get_tcp_session(&format!("ep:{ep}"), &ep)
+                .and_then(|s| crate::direct::ping_session(&s));
+            if let Ok((peer_tag, root)) = pinged {
+                if !peer_tag.is_empty() && peer_tag != self.machine.tag {
+                    self.insert_endpoint(&peer_tag, &ep);
+                    if let Some(s) = self.existing_session(&format!("ep:{ep}")) {
+                        s.register(peer_tag.clone());
+                    }
+                    self.poll_root(&peer_tag, &root, own_root);
+                }
+            }
+        }
         let tags: Vec<String> = self.endpoints.keys().cloned().collect();
         for tag in tags {
             let due = self
@@ -582,43 +779,43 @@ impl SyncCtx {
                 continue;
             }
             self.last_direct_poll.insert(tag.clone(), Instant::now());
-            let Some(ep) = self
-                .endpoints
-                .get(&tag)
-                .filter(|e| e.retry_after <= Instant::now())
-                .map(|e| e.addr.clone())
-            else {
-                continue;
-            };
-            match crate::direct::ping(&ep, &self.cfg.owner(), &self.machine.tag, &self.seed) {
-                Ok((peer_tag, root)) => {
-                    if peer_tag != tag && !peer_tag.is_empty() {
-                        self.endpoints.remove(&tag);
-                        self.insert_endpoint(&peer_tag, &ep);
-                    }
-                    let key_tag = if peer_tag.is_empty() {
-                        tag.clone()
-                    } else {
-                        peer_tag
-                    };
-                    if let Some(e) = self.endpoints.get_mut(&key_tag) {
-                        e.last_seen = Instant::now();
-                    }
-                    if root == own_root {
-                        self.peer_manifests.remove(&key_tag);
-                        self.peer_roots.insert(key_tag, root);
-                    } else if self.peer_roots.get(&key_tag).map(|r| r.as_str())
-                        != Some(root.as_str())
-                    {
-                        if self.fetch_manifest_for_peer(&key_tag, &root).is_ok() {
-                            self.peer_roots.insert(key_tag, root);
+            for ep in self.endpoint_addrs(false, &tag) {
+                let pinged = self
+                    .get_tcp_session(&tag, &ep)
+                    .and_then(|s| crate::direct::ping_session(&s));
+                match pinged {
+                    Ok((peer_tag, root)) => {
+                        let key_tag = if peer_tag.is_empty() {
+                            tag.clone()
+                        } else {
+                            peer_tag
+                        };
+                        if key_tag != tag {
+                            self.remove_endpoint_addr(&tag, &ep);
+                            self.insert_endpoint(&key_tag, &ep);
                         }
+                        self.touch_endpoint(false, &key_tag, &ep);
+                        self.poll_root(&key_tag, &root, own_root);
+                        break;
+                    }
+                    Err(e) => {
+                        debug!("direct ping to {tag} ({ep}) failed: {e:#}");
+                        self.mark_endpoint_failure(false, &tag, &ep, 30);
                     }
                 }
-                Err(e) => {
-                    debug!("direct ping to {tag} ({ep}) failed: {e:#}");
-                    self.mark_endpoint_failure(&tag, 30);
-                }
+            }
+        }
+    }
+
+    fn poll_root(&mut self, key_tag: &str, root: &str, own_root: &str) {
+        if root == own_root {
+            self.peer_manifests.remove(key_tag);
+            self.peer_roots
+                .insert(key_tag.to_string(), root.to_string());
+        } else if self.peer_roots.get(key_tag).map(|r| r.as_str()) != Some(root) {
+            if self.fetch_manifest_for_peer(key_tag, root).is_ok() {
+                self.peer_roots
+                    .insert(key_tag.to_string(), root.to_string());
             }
         }
     }
@@ -670,8 +867,15 @@ impl SyncCtx {
                 }
                 match k.as_str() {
                     "hello" => {
-                        if let Some(addr) = data.get("addr").and_then(Value::as_str) {
-                            self.insert_endpoint(&tag, addr);
+                        if let Some(addrs) = data.get("addrs").and_then(Value::as_array) {
+                            for a in addrs.iter().filter_map(Value::as_str) {
+                                self.insert_endpoint(&tag, a);
+                            }
+                        }
+                        if let Some(addrs) = data.get("udp").and_then(Value::as_array) {
+                            for a in addrs.iter().filter_map(Value::as_str) {
+                                self.insert_udp_endpoint(&tag, a);
+                            }
                         }
                         let root = data
                             .get("root")
@@ -702,6 +906,36 @@ impl SyncCtx {
                         if let Ok(msg) = serde_json::from_value::<PieceReqMsg>(data.clone()) {
                             if !msg.fh.is_empty() && !msg.idx.is_empty() {
                                 piece_reqs.push((msg.fh, msg.idx));
+                            }
+                        }
+                    }
+                    "offer" => {
+                        if let Ok(msg) = serde_json::from_value::<OfferMsg>(data.clone()) {
+                            if msg.to == self.machine.tag {
+                                for a in &msg.addrs {
+                                    self.insert_udp_endpoint(&tag, a);
+                                }
+                                if self.offers_seen.insert(msg.nonce.clone()) {
+                                    if !msg.ack && !msg.addrs.is_empty() {
+                                        let my_addrs = self._direct_server.udp_candidates();
+                                        if let Err(e) = self.publish_offer(
+                                            &tag, &my_addrs, msg.win, &msg.nonce, true,
+                                        ) {
+                                            debug!("offer ack publish failed: {e:#}");
+                                        }
+                                    }
+                                    if !msg.addrs.is_empty() {
+                                        self.pending_punches.insert(
+                                            tag.clone(),
+                                            PunchSchedule {
+                                                win: msg.win,
+                                                addrs: msg.addrs.clone(),
+                                                attempted: false,
+                                                attempted_at: None,
+                                            },
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

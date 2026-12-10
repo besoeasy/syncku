@@ -121,10 +121,13 @@ pub struct Hello {
     pub root: String,
     #[serde(rename = "files")]
     pub files: usize,
-    /// Direct endpoint of the sender (`ip:port`), when direct connections
-    /// are enabled. Inside encrypted data, so the relay cannot read it.
-    #[serde(rename = "addr", skip_serializing_if = "Option::is_none", default)]
-    pub addr: Option<String>,
+    /// Direct TCP candidates of the sender (`ip:port` list: LAN, VPN,
+    /// public-mapped, …). Inside encrypted data, so the relay cannot read it.
+    #[serde(rename = "addrs", default)]
+    pub addrs: Vec<String>,
+    /// UDP punch/transport candidates of the sender.
+    #[serde(rename = "udp", default)]
+    pub udp_addrs: Vec<String>,
 }
 
 pub fn compute_root<'a>(

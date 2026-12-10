@@ -68,7 +68,11 @@ Options
   "privatekey": "<64 hex chars>",
   "publickey": "<64 hex chars>",
   "relay": "https://rabta.space",
-  "listen": "0.0.0.0:0",
+  "listen": "0.0.0.0:22000",
+  "peers": [],
+  "stun_servers": ["stun.l.google.com:19302", "stun1.l.google.com:19302"],
+  "port_mapping": true,
+  "direct_tcp": true,
   "idle_timeout_secs": 3600,
   "log_level": "info",
   "trash_ttl": "48h"
@@ -79,7 +83,11 @@ Options
 | --- | --- |
 | `privatekey` / `publickey` | Ed25519 folder keypair. The public key is the Rabta `owner`. Anyone with this file can read and write the folder — keep it private. |
 | `relay` | Rabta relay base URL, used as fallback transport and rendezvous. |
-| `listen` | Direct-connection listener. `0.0.0.0:0` = any free port (announced to peers); `off` = relay only. |
+| `listen` | Direct-connection listener (default port 22000, TCP+UDP). `0.0.0.0:0` = any free port; `off` = relay only. |
+| `peers` | Manual direct endpoints (`ip:port` / `host:port`) tried for every peer, e.g. a VPS or VPN address. |
+| `stun_servers` | STUN servers used to learn our public address. Set `[]` to disable. |
+| `port_mapping` | Try NAT-PMP mapping of the listen port on the router. |
+| `direct_tcp` | Set `false` for UDP-only direct transport (hole-punched). |
 | `idle_timeout_secs` | Exit after this many seconds without activity; `0` runs forever. |
 | `log_level` | `error`, `warn`, `info`, `debug`, `trace`. `-v`/`-q` override it. |
 | `trash_ttl` | How long trashed files are kept: `30m`, `48h` (default), `7d`, … |
@@ -94,23 +102,35 @@ Options
 └──────────┘   direct (preferred) └────────┘    direct piece  └──────────┘
 ```
 
-1. **Discovery.** Each machine listens on a direct TCP port. Peers learn
-   endpoints two ways: inside encrypted relay `hello` events (the listening
-   address), and by authenticated UDP broadcast on the LAN. Neither requires
-   an account or sees your files.
-2. **Manifests.** Each machine publishes a signed, paged manifest of every
+1. **Discovery.** Each machine listens on a direct TCP port (default 22000)
+   and gathers *candidates*: all interface addresses (LAN/VPN), manual
+   `peers`, a NAT-PMP router mapping for its port, and its public
+   server-reflexive address learned via STUN from the same UDP socket used
+   for punching. Candidates are exchanged inside encrypted relay `hello`
+   events — the relay is the signaling channel, so no separate discovery
+   server exists — and by authenticated UDP broadcast on the LAN.
+2. **Persistent direct sessions.** Conversations run over long-lived,
+   multiplexed TCP sessions (whoever can dial establishes one; requests then
+   flow both ways over it, so a public peer can pull from a machine behind
+   NAT that dialed out). When no TCP path works, the peers coordinate a
+   **UDP hole punch** through relay `offer` events: both sides send
+   handshake packets from their punch sockets inside a shared time window
+   until the NATs let the traffic through, then pieces move over the
+   encrypted UDP session (fragmented, with retransmission).
+3. **Manifests.** Each machine publishes a signed, paged manifest of every
    file version it holds (path, hash, size, mtime, writer tag) plus its
    tombstones, with a root hash so only complete snapshots are trusted.
    Manifests ride the relay (TTL 15 min, heartbeat 10 min) *or* are fetched
    straight from a peer over the direct connection when one is known.
-3. **On-demand pieces.** A machine that needs a file asks for exactly the
+4. **On-demand pieces.** A machine that needs a file asks for exactly the
    missing 64 KiB pieces. It asks a peer that holds the file **directly**
-   first; only when no direct connection to a holder works does it publish a
-   piece request on the relay, and any holder answers with encrypted piece
-   events (TTL 5 min, re-requested with exponential backoff if they expire).
+   first (persistent TCP session, then hole-punched UDP); only when no
+   direct path to a holder works does it publish a piece request on the
+   relay, and any holder answers with encrypted piece events (TTL 5 min,
+   re-requested with exponential backoff if they expire).
    Every piece is hash-verified, the assembled file is verified against the
    manifest hash, and only then renamed into place.
-4. **Direct connection security.** Both sides prove possession of the folder
+5. **Direct connection security.** Both sides prove possession of the folder
    key with HMAC challenges over fresh nonces, then all frames are
    AES-256-GCM under per-session keys. A stranger on the LAN can discover
    that a listener exists, but cannot authenticate, read a manifest, or get
@@ -159,8 +179,10 @@ Options
 
 ## Limitations
 
-- Direct connections need a routable path (same LAN, VPN, port forward, or
-  public IP). Behind NAT without one, syncku uses the relay — by design.
+- Direct connections need a routable path (same LAN, VPN, port forward,
+  NAT-PMP mapping, or a successful UDP hole punch). Symmetric NATs can
+  defeat punching; syncku then uses the relay — by design. Discovery and
+  punching are IPv4 today.
 - A peer must be online at transfer time; the relay is lossy transport, not
   storage. Metadata events eventually expire, but manifests re-announce
   state, so a returning machine reconciles as soon as any holder is online.

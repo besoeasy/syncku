@@ -15,7 +15,19 @@ fn default_relay() -> String {
     "https://rabta.space".to_string()
 }
 fn default_listen() -> String {
-    "0.0.0.0:0".to_string()
+    "0.0.0.0:22000".to_string()
+}
+fn default_peers() -> Vec<String> {
+    Vec::new()
+}
+fn default_stun() -> Vec<String> {
+    vec![
+        "stun.l.google.com:19302".to_string(),
+        "stun1.l.google.com:19302".to_string(),
+    ]
+}
+fn default_true() -> bool {
+    true
 }
 fn default_idle() -> u64 {
     3600
@@ -39,6 +51,20 @@ pub struct Config {
     /// use the relay for everything.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Manual direct endpoints (`ip:port` or `host:port`) tried for every
+    /// peer before giving up on direct connections.
+    #[serde(default = "default_peers")]
+    pub peers: Vec<String>,
+    /// STUN servers used to learn our public (reflexive) address.
+    #[serde(default = "default_stun")]
+    pub stun_servers: Vec<String>,
+    /// Try NAT-PMP port mapping on the router for the listen port.
+    #[serde(default = "default_true")]
+    pub port_mapping: bool,
+    /// Run the direct TCP listener at all (UDP hole punching can still work
+    /// when this is false).
+    #[serde(default = "default_true")]
+    pub direct_tcp: bool,
     #[serde(default = "default_idle")]
     pub idle_timeout_secs: u64,
     #[serde(default = "default_log")]
@@ -154,6 +180,10 @@ pub fn ensure_config(folder: &Path) -> Result<(Config, Machine)> {
             publickey: hex::encode(signing.verifying_key().to_bytes()),
             relay: default_relay(),
             listen: default_listen(),
+            peers: Vec::new(),
+            stun_servers: default_stun(),
+            port_mapping: true,
+            direct_tcp: true,
             idle_timeout_secs: default_idle(),
             log_level: default_log(),
             trash_ttl: default_trash_ttl(),

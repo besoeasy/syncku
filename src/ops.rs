@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::scan::Scan;
 use crate::state::{FileMeta, Pending};
-use crate::sync::{repair_backoff, SyncCtx, PIECE_REQ_MAX, SERVE_CAP};
+use crate::sync::{repair_backoff, PunchSchedule, SyncCtx, PIECE_REQ_MAX, SERVE_CAP};
 use crate::transfer;
 use crate::trash;
 use crate::util;
@@ -121,16 +121,18 @@ impl SyncCtx {
                 ordered.push(tag.clone());
             }
         }
-        ordered
-            .into_iter()
-            .filter_map(|tag| {
-                let ep = self.endpoints.get(&tag)?;
-                if ep.retry_after > Instant::now() {
-                    return None;
+        let mut out: Vec<(String, String)> = Vec::new();
+        for tag in ordered {
+            if let Some(eps) = self.endpoints.get(&tag) {
+                for ep in eps.iter().filter(|e| e.retry_after <= Instant::now()) {
+                    out.push((tag.clone(), ep.addr.clone()));
                 }
-                Some((tag, ep.addr.clone()))
-            })
-            .collect()
+            }
+        }
+        for ep in &self.cfg.peers {
+            out.push((format!("manual:{ep}"), ep.clone()));
+        }
+        out
     }
 
     /// Try to fetch `missing` pieces directly from peers that hold the file.
@@ -153,30 +155,57 @@ impl SyncCtx {
         f.set_len(p.size)?;
         let mut new_all: Vec<u32> = Vec::new();
         let mut remaining: Vec<u32> = missing.to_vec();
+        // 1) Live persistent sessions to holders — no dialing needed, and
+        //    this is the path that works when the holder is behind NAT but
+        //    dialed us first.
+        let holder_tags: Vec<String> = self
+            .peer_manifests
+            .iter()
+            .filter(|(tag, m)| {
+                **tag != self.machine.tag && m.entries.values().any(|e| e.hash == p.hash)
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        for tag in &holder_tags {
+            if remaining.is_empty() {
+                break;
+            }
+            let Some(session) = self.existing_session(tag) else {
+                continue;
+            };
+            match crate::direct::pieces_session(&session, p, &mut f, &remaining, have) {
+                Ok(got) => {
+                    for i in &got {
+                        if !new_all.contains(i) {
+                            new_all.push(*i);
+                        }
+                    }
+                    remaining.retain(|i| !have.contains(i));
+                }
+                Err(e) => debug!("existing session pieces from {tag} failed: {e:#}"),
+            }
+        }
+        // 2) Dial candidates and keep those sessions persistent.
         for (tag, ep) in self.endpoint_candidates(&p.hash) {
             if remaining.is_empty() {
                 break;
             }
-            match crate::direct::fetch_pieces(
-                &ep,
-                &self.cfg.owner(),
-                &self.machine.tag,
-                &self.seed,
-                p,
-                &mut f,
-                &remaining,
-                have,
-            ) {
+            let session = match self.get_tcp_session(&tag, &ep) {
+                Ok(s) => s,
+                Err(e) => {
+                    debug!("direct dial to {tag} ({ep}) failed: {e:#}");
+                    self.mark_endpoint_failure(false, &tag, &ep, 30);
+                    continue;
+                }
+            };
+            match crate::direct::pieces_session(&session, p, &mut f, &remaining, have) {
                 Ok(got) => {
                     if got.is_empty() {
                         // Peer reachable but doesn't hold this file.
-                        self.mark_endpoint_failure(&tag, 60);
+                        self.mark_endpoint_failure(false, &tag, &ep, 60);
                         continue;
                     }
-                    if let Some(e) = self.endpoints.get_mut(&tag) {
-                        e.retry_after = Instant::now();
-                        e.last_seen = Instant::now();
-                    }
+                    self.touch_endpoint(false, &tag, &ep);
                     for i in &got {
                         if !new_all.contains(i) {
                             new_all.push(*i);
@@ -186,12 +215,158 @@ impl SyncCtx {
                 }
                 Err(e) => {
                     debug!("direct pieces from {tag} ({ep}) failed: {e:#}");
-                    self.mark_endpoint_failure(&tag, 30);
+                    self.mark_endpoint_failure(false, &tag, &ep, 30);
                 }
             }
         }
+        // 3) Hole-punched UDP session.
+        if !remaining.is_empty() {
+            let got = self.try_direct_udp(p, &remaining, have, &mut f);
+            for i in &got {
+                if !new_all.contains(i) {
+                    new_all.push(*i);
+                }
+            }
+            remaining.retain(|i| !have.contains(i));
+        }
         f.flush()?;
         Ok(new_all)
+    }
+
+    pub(crate) fn udp_punch_pending(&self, fh: &str) -> bool {
+        self.peer_manifests
+            .iter()
+            .filter(|(tag, m)| {
+                **tag != self.machine.tag && m.entries.values().any(|e| e.hash == fh)
+            })
+            .any(|(tag, _)| self.pending_punches.contains_key(tag))
+    }
+
+    /// Relay-coordinated UDP hole punching: publish an offer (candidates +
+    /// shared attempt window) when we have no session yet, then at the window
+    /// both sides repeatedly send handshake packets from their punch sockets
+    /// until each NAT lets the other's traffic through.
+    pub(crate) fn try_direct_udp(
+        &mut self,
+        p: &Pending,
+        missing: &[u32],
+        have: &mut HashSet<u32>,
+        partial: &mut File,
+    ) -> Vec<u32> {
+        let holder_tags: Vec<String> = self
+            .peer_manifests
+            .iter()
+            .filter(|(tag, m)| {
+                **tag != self.machine.tag && m.entries.values().any(|e| e.hash == p.hash)
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        for tag in &holder_tags {
+            if let Some(session) = self.existing_udp_session(tag) {
+                match crate::direct::fetch_pieces_udp(&session, p, partial, missing, have) {
+                    Ok(got) if !got.is_empty() => return got,
+                    Ok(_) => {
+                        debug!("UDP session to {tag} made no progress; dropping it");
+                        self.udp_sessions.lock().unwrap().remove(tag);
+                    }
+                    Err(e) => {
+                        debug!("UDP pieces from {tag} failed: {e:#}");
+                        self.udp_sessions.lock().unwrap().remove(tag);
+                    }
+                }
+            }
+        }
+        let Some(tag) = holder_tags
+            .iter()
+            .find(|t| !self.endpoint_addrs(true, t).is_empty())
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let now = util::now_secs();
+        // Ensure an offer is out and a punch is scheduled.
+        if !self.pending_punches.contains_key(&tag) {
+            let throttled = self
+                .last_offer
+                .get(&tag)
+                .map(|t| t.elapsed() < Duration::from_secs(60))
+                .unwrap_or(false);
+            if throttled {
+                return Vec::new();
+            }
+            let my_addrs = self._direct_server.udp_candidates();
+            if my_addrs.is_empty() {
+                return Vec::new();
+            }
+            self.last_offer.insert(tag.clone(), Instant::now());
+            let nonce = hex::encode(crate::direct::rand_bytes(16));
+            let win = now + 3;
+            self.offers_seen.insert(nonce.clone());
+            if let Err(e) = self.publish_offer(&tag, &my_addrs, win, &nonce, false) {
+                debug!("offer publish failed: {e:#}");
+                return Vec::new();
+            }
+            self.pending_punches.insert(
+                tag.clone(),
+                crate::sync::PunchSchedule {
+                    win,
+                    addrs: self.endpoint_addrs(true, &tag),
+                    attempted: false,
+                    attempted_at: None,
+                },
+            );
+            return Vec::new(); // window is in the future; later ticks attempt
+        }
+        let sched = self.pending_punches.get(&tag).cloned().unwrap();
+        if now < sched.win {
+            return Vec::new();
+        }
+        if sched.attempted {
+            // Our background process_due_punches attempt may still be running;
+            // if it failed a while ago, reset so a fresh offer can go out.
+            let stale = sched
+                .attempted_at
+                .map(|t| t.elapsed() > Duration::from_secs(30))
+                .unwrap_or(false);
+            if stale {
+                self.pending_punches.remove(&tag);
+                self.last_offer.remove(&tag);
+            }
+            return Vec::new();
+        }
+        if let Some(s) = self.pending_punches.get_mut(&tag) {
+            s.attempted = true;
+            s.attempted_at = Some(Instant::now());
+        }
+        let Some(socket) = self._direct_server.punch_socket() else {
+            return Vec::new();
+        };
+        for ep in &sched.addrs {
+            let session = match crate::direct::udp_connect_attempt(
+                socket.clone(),
+                &self.cfg.owner(),
+                &self.machine.tag,
+                &self.seed,
+                &tag,
+                ep,
+                Duration::from_secs(6),
+                &self.udp_sessions,
+                &self._direct_server.udp_routes,
+                &self._direct_server.udp_handshakes,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    debug!("UDP punch to {tag} ({ep}) failed: {e:#}");
+                    self.mark_endpoint_failure(true, &tag, ep, 30);
+                    continue;
+                }
+            };
+            match crate::direct::fetch_pieces_udp(&session, p, partial, missing, have) {
+                Ok(got) => return got,
+                Err(e) => debug!("UDP pieces from {tag} failed: {e:#}"),
+            }
+        }
+        Vec::new()
     }
 
     pub(crate) fn download_pending(&mut self) -> Result<bool> {
@@ -231,6 +406,10 @@ impl SyncCtx {
                     activity = true;
                 }
                 Ok(_) => {
+                    if self.udp_punch_pending(&p.hash) {
+                        debug!("{}: waiting for UDP hole punch", p.path);
+                        continue;
+                    }
                     debug!("{}: no direct progress; relay fallback", p.path);
                     if let Err(e) = self.publish_piece_req(p, &missing) {
                         debug!("{}: relay piece_req failed: {e:#}", p.path);
@@ -238,6 +417,10 @@ impl SyncCtx {
                     relay_items.push(p.clone());
                 }
                 Err(e) => {
+                    if self.udp_punch_pending(&p.hash) {
+                        debug!("{}: waiting for UDP hole punch", p.path);
+                        continue;
+                    }
                     debug!("{}: direct failed ({e:#}); relay fallback", p.path);
                     if let Err(e) = self.publish_piece_req(p, &missing) {
                         debug!("{}: relay piece_req failed: {e:#}", p.path);
@@ -416,5 +599,57 @@ impl SyncCtx {
         }
         info!("pulled {} ({} bytes)", p.path, p.size);
         Ok(())
+    }
+}
+
+impl SyncCtx {
+    /// Spawn punch attempts whose window has arrived (offers received from
+    /// peers). The attempt thread registers a UDP session on success.
+    pub(crate) fn process_due_punches(&mut self) {
+        let now = util::now_secs();
+        let due: Vec<(String, PunchSchedule)> = self
+            .pending_punches
+            .iter()
+            .filter(|(_, s)| s.win <= now && !s.attempted)
+            .map(|(t, s)| (t.clone(), s.clone()))
+            .collect();
+        for (tag, sched) in due {
+            if let Some(s) = self.pending_punches.get_mut(&tag) {
+                s.attempted = true;
+                s.attempted_at = Some(Instant::now());
+            }
+            let Some(socket) = self._direct_server.punch_socket() else {
+                continue;
+            };
+            let owner = self.cfg.owner();
+            let my_tag = self.machine.tag.clone();
+            let seed = self.seed;
+            let registry = self.udp_sessions.clone();
+            let routes = self._direct_server.udp_routes.clone();
+            let handshakes = self._direct_server.udp_handshakes.clone();
+            let peer_tag = tag.clone();
+            std::thread::spawn(move || {
+                for ep in &sched.addrs {
+                    match crate::direct::udp_connect_attempt(
+                        socket.clone(),
+                        &owner,
+                        &my_tag,
+                        &seed,
+                        &peer_tag,
+                        ep,
+                        Duration::from_secs(6),
+                        &registry,
+                        &routes,
+                        &handshakes,
+                    ) {
+                        Ok(_s) => {
+                            info!("UDP hole punch to {peer_tag} ({ep}) succeeded");
+                            break;
+                        }
+                        Err(e) => debug!("UDP punch to {peer_tag} ({ep}) failed: {e:#}"),
+                    }
+                }
+            });
+        }
     }
 }

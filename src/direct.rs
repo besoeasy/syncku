@@ -9,23 +9,19 @@
 //! is AES-256-GCM frames under per-session keys. A peer without the folder
 //! `syncku.json` learns nothing beyond (at most) that a listener exists.
 
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::crypto;
-use crate::manifest::{self, FileEntry, Manifest, ManifestPage, Tomb};
-use crate::state::Pending;
-use crate::transfer;
+use crate::manifest::{FileEntry, Tomb};
 
 #[derive(Clone, Debug)]
 pub struct ServeInfo {
@@ -44,72 +40,166 @@ pub struct Snapshot {
     pub by_hash: HashMap<String, ServeInfo>,
 }
 
-struct ServerInner {
-    owner: String,
-    tag: String,
-    seed: [u8; 32],
-    snapshot: Arc<Mutex<Snapshot>>,
-    discovered: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+pub(crate) struct ServerInner {
+    pub(crate) owner: String,
+    pub(crate) tag: String,
+    pub(crate) seed: [u8; 32],
+    pub(crate) snapshot: Arc<Mutex<Snapshot>>,
+    pub(crate) discovered: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    pub(crate) sessions: SessionRegistry,
+    pub(crate) udp_sessions: UdpSessionRegistry,
+    pub(crate) udp_routes: UdpRoutes,
+    pub(crate) udp_handshakes: UdpHandshakes,
 }
 
 /// Handle to the background direct server (TCP listener + UDP discovery).
 pub struct DirectServer {
     pub advertised: Option<String>,
     discovered: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    tcp_candidates: Arc<Mutex<Vec<String>>>,
+    udp_candidates: Arc<Mutex<Vec<String>>>,
+    punch_socket: Option<Arc<UdpSocket>>,
+    pub(crate) udp_sessions: UdpSessionRegistry,
+    pub(crate) udp_routes: UdpRoutes,
+    pub(crate) udp_handshakes: UdpHandshakes,
 }
 
 impl DirectServer {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         owner: &str,
         tag: &str,
         signing: &SigningKey,
         listen: &str,
         relay_base: &str,
+        port_mapping: bool,
+        stun_servers: &[String],
+        direct_tcp: bool,
+        sessions: SessionRegistry,
         snapshot: Arc<Mutex<Snapshot>>,
     ) -> DirectServer {
         let discovered = Arc::new(Mutex::new(HashMap::new()));
+        let tcp_candidates = Arc::new(Mutex::new(Vec::new()));
+        let udp_candidates = Arc::new(Mutex::new(Vec::new()));
+        let stun_pending = Arc::new(Mutex::new(HashMap::new()));
+        let udp_sessions: UdpSessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let udp_routes: UdpRoutes = Arc::new(Mutex::new(HashMap::new()));
+        let udp_handshakes: UdpHandshakes = Arc::new(Mutex::new(HashMap::new()));
+        let empty = DirectServer {
+            advertised: None,
+            discovered: discovered.clone(),
+            tcp_candidates: tcp_candidates.clone(),
+            udp_candidates: udp_candidates.clone(),
+            punch_socket: None,
+            udp_sessions: udp_sessions.clone(),
+            udp_routes: udp_routes.clone(),
+            udp_handshakes: udp_handshakes.clone(),
+        };
         let listen_trim = listen.trim();
         if listen_trim.is_empty() || listen_trim == "off" {
-            return DirectServer {
-                advertised: None,
-                discovered,
-            };
+            return empty;
         }
-        let listener = match TcpListener::bind(listen_trim) {
-            Ok(l) => l,
+        let desired: SocketAddr = match listen_trim.to_socket_addrs() {
+            Ok(mut it) => match it.next() {
+                Some(a) => a,
+                None => return empty,
+            },
             Err(e) => {
-                log::warn!("direct listener on {listen_trim} failed ({e}); relay-only mode");
-                return DirectServer {
-                    advertised: None,
-                    discovered,
-                };
+                log::warn!("cannot parse listen {listen_trim} ({e}); relay-only mode");
+                return empty;
             }
         };
-        let local = listener
-            .local_addr()
-            .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
-        let advertised_ip = if local.ip().is_unspecified() {
-            detect_lan_ip(relay_base).unwrap_or_else(|| "127.0.0.1".parse().unwrap())
+        // Dedicated UDP socket for STUN + (later) hole-punched transport.
+        // Bound to the same numeric port as the TCP listener when fixed, so
+        // a single router forwarding covers both.
+        let punch_socket = UdpSocket::bind(("0.0.0.0", desired.port()))
+            .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
+            .ok()
+            .map(Arc::new);
+        let punch_port = punch_socket
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
+        // TCP listener (optional in UDP-only mode).
+        let listener = if direct_tcp {
+            match TcpListener::bind(listen_trim) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    log::warn!(
+                        "direct listener on {listen_trim} failed ({e}); trying an ephemeral port"
+                    );
+                    TcpListener::bind((desired.ip(), 0)).ok()
+                }
+            }
         } else {
-            local.ip()
+            None
         };
-        let advertised = SocketAddr::new(advertised_ip, local.port()).to_string();
+        let tcp_port = listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
+        let base_ips = interface_ips(desired.ip(), relay_base);
+        if direct_tcp && tcp_port != 0 {
+            *tcp_candidates.lock().unwrap() = base_ips
+                .iter()
+                .map(|ip| format!("{ip}:{tcp_port}"))
+                .collect();
+        }
+        if punch_port != 0 {
+            *udp_candidates.lock().unwrap() = base_ips
+                .iter()
+                .map(|ip| format!("{ip}:{punch_port}"))
+                .collect();
+        }
+        let advertised = tcp_candidates.lock().unwrap().first().cloned();
         let inner = Arc::new(ServerInner {
             owner: owner.to_string(),
             tag: tag.to_string(),
             seed: signing.to_bytes(),
             snapshot,
             discovered: discovered.clone(),
+            sessions,
+            udp_sessions: udp_sessions.clone(),
+            udp_routes: udp_routes.clone(),
+            udp_handshakes: udp_handshakes.clone(),
         });
-        {
-            let inner = inner.clone();
-            std::thread::spawn(move || accept_loop(listener, inner));
+        if let Some(sock) = &punch_socket {
+            crate::udp::spawn_udp_demux(sock.clone(), stun_pending.clone(), inner.clone());
         }
-        spawn_discovery(inner.clone(), local.port());
-        log::info!("direct listener at {advertised} (fallback: relay)");
+        if let Some(listener) = listener {
+            let inner2 = inner.clone();
+            std::thread::spawn(move || accept_loop(listener, inner2));
+        }
+        spawn_discovery(inner.clone(), tcp_port);
+        spawn_candidate_refresh(
+            tcp_candidates.clone(),
+            udp_candidates.clone(),
+            punch_socket.clone(),
+            stun_pending.clone(),
+            stun_servers.to_vec(),
+            port_mapping,
+            desired.ip(),
+            relay_base.to_string(),
+            tcp_port,
+            punch_port,
+            direct_tcp,
+        );
+        if let Some(first) = &advertised {
+            log::info!("direct listener at {first} (fallback: relay)");
+        } else if punch_port != 0 {
+            log::info!("direct UDP punch socket at :{punch_port} (no TCP listener)");
+        }
         DirectServer {
-            advertised: Some(advertised),
+            advertised,
             discovered,
+            tcp_candidates,
+            udp_candidates,
+            punch_socket,
+            udp_sessions,
+            udp_routes,
+            udp_handshakes,
         }
     }
 
@@ -118,6 +208,187 @@ impl DirectServer {
         let mut map = self.discovered.lock().unwrap();
         map.drain().map(|(tag, (addr, _))| (tag, addr)).collect()
     }
+
+    /// Current direct TCP candidates to advertise to peers.
+    pub fn candidates(&self) -> Vec<String> {
+        self.tcp_candidates.lock().unwrap().clone()
+    }
+
+    /// Current UDP candidates (punch/transport endpoints) to advertise.
+    pub fn udp_candidates(&self) -> Vec<String> {
+        self.udp_candidates.lock().unwrap().clone()
+    }
+
+    pub fn punch_socket(&self) -> Option<Arc<UdpSocket>> {
+        self.punch_socket.clone()
+    }
+}
+
+fn interface_ips(desired_ip: std::net::IpAddr, relay_base: &str) -> Vec<std::net::IpAddr> {
+    use std::net::IpAddr;
+    if !desired_ip.is_unspecified() {
+        return vec![desired_ip];
+    }
+    let mut ips: Vec<IpAddr> = Vec::new();
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    if let Ok(list) = local_ip_address::list_afinet_netifas() {
+        for (_name, ip) in list {
+            if ip.is_ipv4() && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    if let Some(ip) = detect_lan_ip(relay_base) {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    if !ips.contains(&loopback) {
+        ips.push(loopback);
+    }
+    ips
+}
+
+fn spawn_candidate_refresh(
+    tcp_candidates: Arc<Mutex<Vec<String>>>,
+    udp_candidates: Arc<Mutex<Vec<String>>>,
+    punch_socket: Option<Arc<UdpSocket>>,
+    stun_pending: Arc<Mutex<HashMap<String, std::sync::mpsc::SyncSender<Vec<u8>>>>>,
+    stun_servers: Vec<String>,
+    port_mapping: bool,
+    desired_ip: std::net::IpAddr,
+    relay_base: String,
+    tcp_port: u16,
+    punch_port: u16,
+    direct_tcp: bool,
+) {
+    std::thread::spawn(move || loop {
+        let ips = interface_ips(desired_ip, &relay_base);
+        let mut tcp_extra: Vec<String> = Vec::new();
+        let mut udp_extra: Vec<String> = Vec::new();
+        if port_mapping && tcp_port != 0 {
+            let (mtcp, mudp) = nat_pmp_map(&ips, tcp_port, punch_port);
+            if let Some(a) = mtcp {
+                tcp_extra.push(a.to_string());
+            }
+            if let Some(a) = mudp {
+                udp_extra.push(a.to_string());
+            }
+        }
+        if let Some(sock) = &punch_socket {
+            for server in &stun_servers {
+                if let Some(refl) = crate::udp::stun_query(sock, &stun_pending, server) {
+                    udp_extra.push(refl.to_string());
+                    if direct_tcp && tcp_port != 0 && refl.port() == tcp_port {
+                        tcp_extra.push(format!("{}:{tcp_port}", refl.ip()));
+                    }
+                }
+            }
+        }
+        if direct_tcp && tcp_port != 0 {
+            let mut v: Vec<String> = ips.iter().map(|ip| format!("{ip}:{tcp_port}")).collect();
+            for x in tcp_extra {
+                if !v.contains(&x) {
+                    v.push(x);
+                }
+            }
+            *tcp_candidates.lock().unwrap() = v;
+        }
+        if punch_port != 0 {
+            let mut v: Vec<String> = ips.iter().map(|ip| format!("{ip}:{punch_port}")).collect();
+            for x in udp_extra {
+                if !v.contains(&x) {
+                    v.push(x);
+                }
+            }
+            *udp_candidates.lock().unwrap() = v;
+        }
+        std::thread::sleep(Duration::from_secs(300));
+    });
+}
+
+/// NAT-PMP port mapping against `x.x.x.1` / `x.x.x.254` gateways. Returns
+/// (tcp external addr, udp external addr) for any mapping that succeeded.
+fn nat_pmp_map(
+    ips: &[std::net::IpAddr],
+    tcp_port: u16,
+    udp_port: u16,
+) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    let mut gateways: Vec<std::net::Ipv4Addr> = Vec::new();
+    for ip in ips {
+        if let std::net::IpAddr::V4(v4) = ip {
+            if v4.is_loopback() {
+                continue;
+            }
+            let o = v4.octets();
+            for last in [1u8, 254u8] {
+                let gw = std::net::Ipv4Addr::new(o[0], o[1], o[2], last);
+                if !gateways.contains(&gw) {
+                    gateways.push(gw);
+                }
+            }
+        }
+    }
+    for gw in gateways {
+        let Some(ext_ip) = nat_pmp_external_ip(gw) else {
+            continue;
+        };
+        let tcp = if tcp_port != 0 {
+            nat_pmp_mapping(gw, 0, tcp_port, tcp_port).map(|p| SocketAddr::from((ext_ip, p)))
+        } else {
+            None
+        };
+        let udp = if udp_port != 0 {
+            nat_pmp_mapping(gw, 1, udp_port, udp_port).map(|p| SocketAddr::from((ext_ip, p)))
+        } else {
+            None
+        };
+        if tcp.is_some() || udp.is_some() {
+            return (tcp, udp);
+        }
+    }
+    log::debug!("NAT-PMP: no gateway responded");
+    (None, None)
+}
+
+fn nat_pmp_send(gw: std::net::Ipv4Addr, req: &[u8]) -> Option<Vec<u8>> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(800)))
+        .ok()?;
+    let dest = SocketAddr::from((gw, 5351));
+    sock.send_to(req, dest).ok()?;
+    let mut buf = [0u8; 64];
+    let (n, _from) = sock.recv_from(&mut buf).ok()?;
+    Some(buf[..n].to_vec())
+}
+
+fn nat_pmp_external_ip(gw: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
+    // version 0, opcode 0 (public IP), ports/lifetime zero.
+    let resp = nat_pmp_send(gw, &[0u8; 12])?;
+    if resp.len() < 12 || resp[0] != 0 || resp[1] != 0 || resp[2] != 0 || resp[3] != 0 {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::new(
+        resp[8], resp[9], resp[10], resp[11],
+    ))
+}
+
+fn nat_pmp_mapping(
+    gw: std::net::Ipv4Addr,
+    opcode: u8,
+    internal: u16,
+    suggested: u16,
+) -> Option<u16> {
+    let mut req = vec![0u8, opcode, 0, 0];
+    req.extend_from_slice(&internal.to_be_bytes());
+    req.extend_from_slice(&suggested.to_be_bytes());
+    req.extend_from_slice(&3600u32.to_be_bytes());
+    let resp = nat_pmp_send(gw, &req)?;
+    if resp.len() < 16 || resp[0] != 0 || resp[1] != 128 + opcode || resp[2] != 0 || resp[3] != 0 {
+        return None;
+    }
+    Some(u16::from_be_bytes([resp[12], resp[13]]))
 }
 
 fn accept_loop(listener: TcpListener, inner: Arc<ServerInner>) {
@@ -125,7 +396,7 @@ fn accept_loop(listener: TcpListener, inner: Arc<ServerInner>) {
         let Ok(stream) = stream else { continue };
         let inner = inner.clone();
         std::thread::spawn(move || {
-            let _ = serve_conn(stream, &inner);
+            let _ = serve_conn(stream, inner);
         });
     }
 }
@@ -228,12 +499,14 @@ fn spawn_discovery(inner: Arc<ServerInner>, tcp_port: u16) {
             if expect != auth {
                 continue;
             }
-            let endpoint = format!("{}:{}", from.ip(), tcp);
-            inner
-                .discovered
-                .lock()
-                .unwrap()
-                .insert(tag.to_string(), (endpoint.clone(), Instant::now()));
+            if tcp != 0 {
+                let endpoint = format!("{}:{}", from.ip(), tcp);
+                inner
+                    .discovered
+                    .lock()
+                    .unwrap()
+                    .insert(tag.to_string(), (endpoint.clone(), Instant::now()));
+            }
             if kind == "disc" {
                 let reply_msg = format!(
                     "syncku/resp/v1|{}|{}|{}|{}",
@@ -269,498 +542,10 @@ fn rand_hex(n: usize) -> String {
     hex::encode(rand_bytes(n))
 }
 
-// ------------------------------------------------------------------ framing
-
-struct FrameCipher {
-    key: [u8; 32],
-    prefix: [u8; 4],
-    counter: u64,
-}
-
-impl FrameCipher {
-    fn new(key: [u8; 32], prefix: [u8; 4]) -> Self {
-        Self {
-            key,
-            prefix,
-            counter: 0,
-        }
-    }
-    fn nonce(&mut self) -> [u8; 12] {
-        let mut n = [0u8; 12];
-        n[..4].copy_from_slice(&self.prefix);
-        n[4..].copy_from_slice(&self.counter.to_be_bytes());
-        self.counter += 1;
-        n
-    }
-    fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = self.nonce();
-        crypto::aes_encrypt(&self.key, &nonce, plaintext)
-    }
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = self.nonce();
-        crypto::aes_decrypt(&self.key, &nonce, ciphertext)
-    }
-}
-
-const FRAME_JSON: u8 = b'J';
-const FRAME_PIECE: u8 = b'P';
-
-fn write_frame(w: &mut TcpStream, c: &mut FrameCipher, kind: u8, body: &[u8]) -> Result<()> {
-    let mut plain = Vec::with_capacity(body.len() + 1);
-    plain.push(kind);
-    plain.extend_from_slice(body);
-    let ct = c.encrypt(&plain)?;
-    w.write_all(&(ct.len() as u32).to_be_bytes())?;
-    w.write_all(&ct)?;
-    w.flush()?;
-    Ok(())
-}
-
-fn read_frame(r: &mut BufReader<TcpStream>, c: &mut FrameCipher) -> Result<(u8, Vec<u8>)> {
-    let mut lenb = [0u8; 4];
-    r.read_exact(&mut lenb)?;
-    let len = u32::from_be_bytes(lenb) as usize;
-    if len == 0 || len > 2_000_000 {
-        bail!("bad frame length {len}");
-    }
-    let mut ct = vec![0u8; len];
-    r.read_exact(&mut ct)?;
-    let plain = c.decrypt(&ct)?;
-    if plain.is_empty() {
-        bail!("empty frame");
-    }
-    Ok((plain[0], plain[1..].to_vec()))
-}
-
-fn read_line(r: &mut BufReader<TcpStream>) -> Result<Value> {
-    let mut line = Vec::new();
-    let n = r.read_until(b'\n', &mut line)?;
-    if n == 0 || n > 8192 {
-        bail!("bad handshake line");
-    }
-    Ok(serde_json::from_slice(&line)?)
-}
-
-fn write_line(w: &mut TcpStream, v: &Value) -> Result<()> {
-    let mut b = serde_json::to_vec(v)?;
-    b.push(b'\n');
-    w.write_all(&b)?;
-    w.flush()?;
-    Ok(())
-}
-
-fn session_keys(
-    seed: &[u8; 32],
-    client_nonce: &[u8],
-    server_nonce: &[u8],
-) -> Result<([u8; 32], [u8; 32], [u8; 32])> {
-    let mut salt = client_nonce.to_vec();
-    salt.extend_from_slice(server_nonce);
-    let master = crypto::hkdf32(seed, Some(&salt), b"syncku-direct/session/v1")?;
-    let c2s = crypto::hkdf32(seed, Some(&salt), b"syncku-direct/c2s/v1")?;
-    let s2c = crypto::hkdf32(seed, Some(&salt), b"syncku-direct/s2c/v1")?;
-    Ok((master, c2s, s2c))
-}
-
-// -------------------------------------------------------------------- server
-
-fn serve_conn(stream: TcpStream, inner: &ServerInner) -> Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_nodelay(true);
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let hs = read_line(&mut reader)?;
-    if hs.get("owner").and_then(Value::as_str) != Some(inner.owner.as_str()) {
-        bail!("wrong folder");
-    }
-    let client_nonce_hex = hs.get("nonce").and_then(Value::as_str).context("nonce")?;
-    let client_nonce = hex::decode(client_nonce_hex)?;
-    if client_nonce.len() != 16 {
-        bail!("bad client nonce");
-    }
-    let cprefix_hex = hs
-        .get("cprefix")
-        .and_then(Value::as_str)
-        .context("cprefix")?;
-    let cprefix_bytes = hex::decode(cprefix_hex)?;
-    if cprefix_bytes.len() != 4 {
-        bail!("bad client prefix");
-    }
-    let mut cprefix = [0u8; 4];
-    cprefix.copy_from_slice(&cprefix_bytes);
-    let server_nonce = rand_bytes(16);
-    let sprefix = rand_bytes(4);
-    let (master, c2s, s2c) = session_keys(&inner.seed, &client_nonce, &server_nonce)?;
-    let sproof = crypto::hmac_sha256(
-        &master,
-        format!(
-            "syncku-direct/server/v1|{}|{}|{}",
-            hex::encode(&client_nonce),
-            hex::encode(&server_nonce),
-            inner.owner
-        )
-        .as_bytes(),
-    );
-    write_line(
-        &mut writer,
-        &json!({"nonce":hex::encode(&server_nonce),"proof":hex::encode(sproof),"sprefix":hex::encode(&sprefix)}),
-    )?;
-    let proofline = read_line(&mut reader)?;
-    let cproof_hex = proofline
-        .get("proof")
-        .and_then(Value::as_str)
-        .context("proof")?;
-    let expect = crypto::hmac_sha256(
-        &master,
-        format!(
-            "syncku-direct/client/v1|{}|{}|{}",
-            hex::encode(&client_nonce),
-            hex::encode(&server_nonce),
-            inner.owner
-        )
-        .as_bytes(),
-    );
-    if hex::decode(cproof_hex)? != expect.to_vec() {
-        bail!("bad client proof");
-    }
-    let mut sprefix_arr = [0u8; 4];
-    sprefix_arr.copy_from_slice(&sprefix);
-    let mut read_cipher = FrameCipher::new(c2s, cprefix);
-    let mut write_cipher = FrameCipher::new(s2c, sprefix_arr);
-    loop {
-        let (kind, body) = match read_frame(&mut reader, &mut read_cipher) {
-            Ok(v) => v,
-            Err(_) => return Ok(()), // peer went away
-        };
-        if kind != FRAME_JSON {
-            continue;
-        }
-        let req: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        match req.get("k").and_then(Value::as_str).unwrap_or("") {
-            "ping" => {
-                let root = inner.snapshot.lock().unwrap().root.clone();
-                write_frame(
-                    &mut writer,
-                    &mut write_cipher,
-                    FRAME_JSON,
-                    &serde_json::to_vec(&json!({"k":"pong","tag":inner.tag,"root":root}))?,
-                )?;
-            }
-            "manifest" => {
-                let m = {
-                    let snap = inner.snapshot.lock().unwrap();
-                    Manifest {
-                        root: snap.root.clone(),
-                        entries: snap
-                            .entries
-                            .iter()
-                            .cloned()
-                            .map(|e| (e.path.clone(), e))
-                            .collect(),
-                        tombs: snap
-                            .tombs
-                            .iter()
-                            .cloned()
-                            .map(|t| (t.path.clone(), t))
-                            .collect(),
-                    }
-                };
-                let pages = manifest::pack_pages(&m);
-                write_frame(
-                    &mut writer,
-                    &mut write_cipher,
-                    FRAME_JSON,
-                    &serde_json::to_vec(
-                        &json!({"k":"manifest_begin","root":m.root,"n":pages.len()}),
-                    )?,
-                )?;
-                for page in &pages {
-                    write_frame(
-                        &mut writer,
-                        &mut write_cipher,
-                        FRAME_JSON,
-                        &serde_json::to_vec(page)?,
-                    )?;
-                }
-                write_frame(
-                    &mut writer,
-                    &mut write_cipher,
-                    FRAME_JSON,
-                    &serde_json::to_vec(&json!({"k":"end","count":pages.len()}))?,
-                )?;
-            }
-            "pieces" => {
-                let fh = req
-                    .get("fh")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let idx: Vec<u32> = req
-                    .get("idx")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_u64().map(|n| n as u32))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let info = inner.snapshot.lock().unwrap().by_hash.get(&fh).cloned();
-                let Some(info) = info else {
-                    write_frame(
-                        &mut writer,
-                        &mut write_cipher,
-                        FRAME_JSON,
-                        &serde_json::to_vec(&json!({"k":"end","count":0}))?,
-                    )?;
-                    continue;
-                };
-                // Never serve a file whose on-disk content no longer matches
-                // the advertised hash.
-                let served = (|| -> Result<u32> {
-                    let (h, _, _) = transfer::hash_file(&info.path, info.chunk_size as usize)?;
-                    if hex::encode(h) != fh {
-                        bail!("hash mismatch on disk");
-                    }
-                    let mut file = File::open(&info.path)?;
-                    let mut buf = vec![0u8; info.chunk_size as usize];
-                    let mut sent = 0u32;
-                    for index in idx.iter().copied().filter(|&i| i < info.total) {
-                        use std::io::Seek;
-                        use std::io::SeekFrom;
-                        file.seek(SeekFrom::Start(index as u64 * info.chunk_size as u64))?;
-                        let n = transfer::read_chunk(&mut file, &mut buf)?;
-                        let ch = crypto::sha256(&buf[..n]);
-                        let payload = transfer::encode_piece_payload(
-                            index,
-                            info.total,
-                            n as u32,
-                            &ch,
-                            &buf[..n],
-                        );
-                        write_frame(&mut writer, &mut write_cipher, FRAME_PIECE, &payload)?;
-                        sent += 1;
-                    }
-                    Ok(sent)
-                })();
-                match served {
-                    Ok(sent) => write_frame(
-                        &mut writer,
-                        &mut write_cipher,
-                        FRAME_JSON,
-                        &serde_json::to_vec(&json!({"k":"end","count":sent}))?,
-                    )?,
-                    Err(e) => write_frame(
-                        &mut writer,
-                        &mut write_cipher,
-                        FRAME_JSON,
-                        &serde_json::to_vec(&json!({"k":"end","count":0,"error":e.to_string()}))?,
-                    )?,
-                }
-            }
-            _ => {
-                let _ = write_frame(
-                    &mut writer,
-                    &mut write_cipher,
-                    FRAME_JSON,
-                    b"{\"k\":\"end\",\"count\":0,\"error\":\"unknown request\"}",
-                );
-            }
-        }
-    }
-}
-
-// -------------------------------------------------------------------- client
-
-struct Conn {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
-    read_cipher: FrameCipher,
-    write_cipher: FrameCipher,
-}
-
-fn connect(endpoint: &str, owner: &str, tag: &str, seed: &[u8; 32]) -> Result<Conn> {
-    let addr: SocketAddr = endpoint
-        .parse()
-        .with_context(|| format!("bad endpoint {endpoint}"))?;
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .with_context(|| format!("connect {endpoint}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_nodelay(true);
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let client_nonce = rand_bytes(16);
-    let cprefix = rand_bytes(4);
-    write_line(
-        &mut writer,
-        &json!({"v":1,"owner":owner,"tag":tag,"nonce":hex::encode(&client_nonce),"cprefix":hex::encode(&cprefix)}),
-    )?;
-    let resp = read_line(&mut reader)?;
-    let server_nonce = hex::decode(
-        resp.get("nonce")
-            .and_then(Value::as_str)
-            .context("server nonce")?,
-    )?;
-    let sprefix_bytes = hex::decode(
-        resp.get("sprefix")
-            .and_then(Value::as_str)
-            .context("sprefix")?,
-    )?;
-    if server_nonce.len() != 16 || sprefix_bytes.len() != 4 {
-        bail!("bad server handshake");
-    }
-    let (master, c2s, s2c) = session_keys(seed, &client_nonce, &server_nonce)?;
-    let expect = crypto::hmac_sha256(
-        &master,
-        format!(
-            "syncku-direct/server/v1|{}|{}|{owner}",
-            hex::encode(&client_nonce),
-            hex::encode(&server_nonce)
-        )
-        .as_bytes(),
-    );
-    let proof = hex::decode(
-        resp.get("proof")
-            .and_then(Value::as_str)
-            .context("server proof")?,
-    )?;
-    if proof != expect.to_vec() {
-        bail!("server proof mismatch (wrong folder key?)");
-    }
-    let cproof = crypto::hmac_sha256(
-        &master,
-        format!(
-            "syncku-direct/client/v1|{}|{}|{owner}",
-            hex::encode(&client_nonce),
-            hex::encode(&server_nonce)
-        )
-        .as_bytes(),
-    );
-    write_line(&mut writer, &json!({"proof":hex::encode(cproof)}))?;
-    let mut cp = [0u8; 4];
-    cp.copy_from_slice(&cprefix);
-    let mut sp = [0u8; 4];
-    sp.copy_from_slice(&sprefix_bytes);
-    Ok(Conn {
-        reader,
-        writer,
-        read_cipher: FrameCipher::new(s2c, sp),
-        write_cipher: FrameCipher::new(c2s, cp),
-    })
-}
-
-impl Conn {
-    fn request(&mut self, req: &Value) -> Result<()> {
-        write_frame(
-            &mut self.writer,
-            &mut self.write_cipher,
-            FRAME_JSON,
-            &serde_json::to_vec(req)?,
-        )
-    }
-}
-
-/// Ask a peer who it is and what its current manifest root is.
-pub fn ping(endpoint: &str, owner: &str, tag: &str, seed: &[u8; 32]) -> Result<(String, String)> {
-    let mut conn = connect(endpoint, owner, tag, seed)?;
-    conn.request(&json!({"k":"ping"}))?;
-    loop {
-        let (kind, body) = read_frame(&mut conn.reader, &mut conn.read_cipher)?;
-        if kind != FRAME_JSON {
-            continue;
-        }
-        let v: Value = serde_json::from_slice(&body)?;
-        if v.get("k").and_then(Value::as_str) == Some("pong") {
-            let t = v
-                .get("tag")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let root = v
-                .get("root")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            return Ok((t, root));
-        }
-    }
-}
-
-/// Fetch and root-verify a peer's full manifest over a direct connection.
-pub fn fetch_manifest(
-    endpoint: &str,
-    owner: &str,
-    tag: &str,
-    seed: &[u8; 32],
-    expected_root: &str,
-) -> Result<Manifest> {
-    let mut conn = connect(endpoint, owner, tag, seed)?;
-    conn.request(&json!({"k":"manifest"}))?;
-    let mut pages: Vec<ManifestPage> = Vec::new();
-    loop {
-        let (kind, body) = read_frame(&mut conn.reader, &mut conn.read_cipher)?;
-        if kind != FRAME_JSON {
-            continue;
-        }
-        let v: Value = serde_json::from_slice(&body)?;
-        match v.get("k").and_then(Value::as_str).unwrap_or("") {
-            "manifest_begin" => {
-                if v.get("root").and_then(Value::as_str) != Some(expected_root) {
-                    bail!("manifest root changed mid-request");
-                }
-            }
-            "end" => break,
-            _ => {
-                // Each page arrives as its own JSON frame (a ManifestPage).
-                let page: ManifestPage = serde_json::from_value(v)?;
-                pages.push(page);
-            }
-        }
-    }
-    manifest::assemble(pages, expected_root)
-}
-
-/// Stream requested pieces from a peer into the partial file. Returns the
-/// indexes newly written. A successful connection to a peer that doesn't hold
-/// the file yields an empty vec (caller should try the next peer / relay).
-#[allow(clippy::too_many_arguments)]
-pub fn fetch_pieces(
-    endpoint: &str,
-    owner: &str,
-    tag: &str,
-    seed: &[u8; 32],
-    p: &Pending,
-    partial: &mut File,
-    missing: &[u32],
-    have: &mut HashSet<u32>,
-) -> Result<Vec<u32>> {
-    let mut conn = connect(endpoint, owner, tag, seed)?;
-    conn.request(&json!({"k":"pieces","fh":p.hash,"idx":missing}))?;
-    let mut got_new = Vec::new();
-    loop {
-        let (kind, body) = read_frame(&mut conn.reader, &mut conn.read_cipher)?;
-        match kind {
-            FRAME_PIECE => {
-                if transfer::write_piece(partial, p, have, &body) {
-                    let (index, _, _, _, _) = transfer::decode_piece_payload(&body)?;
-                    got_new.push(index);
-                }
-            }
-            FRAME_JSON => {
-                let v: Value = serde_json::from_slice(&body)?;
-                if v.get("k").and_then(Value::as_str) == Some("end") {
-                    if let Some(err) = v.get("error").and_then(Value::as_str) {
-                        if got_new.is_empty() {
-                            bail!("direct serve refused: {err}");
-                        }
-                    }
-                    break;
-                }
-            }
-            _ => continue,
-        }
-    }
-    Ok(got_new)
-}
+pub(crate) use crate::session::serve_conn;
+pub use crate::session::{
+    connect_session, manifest_session, pieces_session, ping_session, SessionRegistry, TcpSession,
+};
+pub use crate::udp::{
+    fetch_pieces_udp, udp_connect_attempt, UdpHandshakes, UdpRoutes, UdpSession, UdpSessionRegistry,
+};
