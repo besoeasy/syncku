@@ -4,6 +4,7 @@ version = "0.0.1"
 edition = "2021"
 description = "Folder sync over direct peer connections, with Rabta relay fallback"
 license = "MIT"
+repository = "https://github.com/besoeasy/syncku"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -29,4 +30,9 @@ urlencoding = "2"
 tempfile = "3"
 
 [profile.release]
+lto = "thin"
+
+# The profile that 'dist' builds with for GitHub releases
+[profile.dist]
+inherits = "release"
 lto = "thin"

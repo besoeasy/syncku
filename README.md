@@ -17,9 +17,35 @@ contents are encrypted end to end.
 
 ## Install
 
-### Prebuilt binary (Linux x86_64)
+### Prebuilt binaries
 
-Current release: **0.0.1** — a static (musl) binary, no runtime dependencies:
+Prebuilt binaries for Linux (static musl), macOS and Windows are attached to
+each [release](https://github.com/besoeasy/syncku/releases). They are built by
+`.github/workflows/release.yml` (cargo-dist — see `dist-workspace.toml`) when a
+`vX.Y.Z` tag matching the `Cargo.toml` version is pushed.
+
+Shell installer (Linux and macOS):
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/besoeasy/syncku/releases/latest/download/syncku-installer.sh | sh
+```
+
+PowerShell installer (Windows):
+
+```powershell
+irm https://github.com/besoeasy/syncku/releases/latest/download/syncku-installer.ps1 | iex
+```
+
+If you installed with either installer, a `syncku-update` helper is installed
+next to the binary; run it to fetch and install the latest release. Otherwise,
+download the new release or re-run the installer.
+
+Or download an archive directly. The target triples are
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+`x86_64-apple-darwin`, `aarch64-apple-darwin`,
+`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`. For example, 64-bit
+Linux (current release: **0.0.1** — a static musl binary, no runtime
+dependencies):
 
 ```bash
 cd /tmp

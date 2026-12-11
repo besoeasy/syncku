@@ -1,0 +1,29 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = ["shell", "powershell"]
+# Ship a syncku-update helper with the installers
+install-updater = true
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-pc-windows-msvc",
+    "x86_64-pc-windows-msvc",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]
+# Where to host releases
+hosting = "github"
+
+# Build Windows ARM64 natively on GitHub's ARM Windows runner instead of
+# cross-compiling with cargo-xwin (ring fails to cross-compile under xwin).
+[dist.github-custom-runners]
+aarch64-pc-windows-msvc = "windows-11-arm"
