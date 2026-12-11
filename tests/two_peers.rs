@@ -289,6 +289,55 @@ fn relay_fallback_when_direct_disabled() {
 }
 
 #[test]
+fn empty_file_syncs_via_relay() {
+    // Regression: a zero-byte file has zero pieces, so the relay download
+    // path must still create the (empty) partial file its finalize step
+    // hashes. The old relay-only code returned early before creating it and
+    // then failed every tick with ENOENT. Direct transfer covers empty
+    // files already (see direct_preferred_...); this covers the relay path
+    // in both directions, plus truncating a synced file down to empty.
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::default();
+    let relay: Arc<dyn Relay> = Arc::new(fake.clone());
+    let mut a = make_peer(tmp.path(), "a", &relay, 23, None, "off");
+    let mut b = make_peer(tmp.path(), "b", &relay, 24, Some(a.cfg.clone()), "off");
+
+    let (adir, bdir) = (a.dir.clone(), b.dir.clone());
+
+    write_file(&a.dir, "empty.txt", b"", BASE + 900);
+    run_until(
+        &mut a,
+        &mut b,
+        || read(&bdir, "empty.txt") == Some(Vec::new()),
+        "empty file A->B via relay",
+    );
+
+    write_file(&b.dir, "from-b-empty.txt", b"", BASE + 1000);
+    run_until(
+        &mut a,
+        &mut b,
+        || read(&adir, "from-b-empty.txt") == Some(Vec::new()),
+        "empty file B->A via relay",
+    );
+
+    write_file(&a.dir, "doc.txt", b"some content", BASE + 1100);
+    run_until(
+        &mut a,
+        &mut b,
+        || read(&bdir, "doc.txt").as_deref() == Some(b"some content".as_slice()),
+        "non-empty file syncs before truncation",
+    );
+
+    write_file(&a.dir, "doc.txt", b"", BASE + 1200);
+    run_until(
+        &mut a,
+        &mut b,
+        || read(&bdir, "doc.txt") == Some(Vec::new()),
+        "truncation to empty propagates via relay",
+    );
+}
+
+#[test]
 fn delete_propagates_and_trash_keeps_a_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = FakeRelay::default();
