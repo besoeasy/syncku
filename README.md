@@ -3,6 +3,10 @@
 **Folder sync that talks directly to your other machines first, and only
 falls back to a Rabta relay when no direct connection works.**
 
+[![Release](https://img.shields.io/github/v/release/besoeasy/syncku)](https://github.com/besoeasy/syncku/releases/latest)
+[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![License](https://img.shields.io/github/license/besoeasy/syncku)](LICENSE)
+
 Point it at a folder and every machine sharing that folder's `syncku.json`
 keeps a mirror of the folder. No accounts, no discovery servers, no central
 storage of your files. On a LAN your machines exchange data peer-to-peer over
@@ -13,7 +17,21 @@ contents are encrypted end to end.
 
 ## Install
 
-Build from source (Rust 1.75+):
+### Prebuilt binary (Linux x86_64)
+
+Current release: **0.0.1** — a static (musl) binary, no runtime dependencies:
+
+```bash
+cd /tmp
+curl -fsSLO https://github.com/besoeasy/syncku/releases/latest/download/syncku-x86_64-unknown-linux-musl.tar.xz
+curl -fsSLO https://github.com/besoeasy/syncku/releases/latest/download/syncku-x86_64-unknown-linux-musl.tar.xz.sha256
+sha256sum -c syncku-x86_64-unknown-linux-musl.tar.xz.sha256
+tar -xJf syncku-x86_64-unknown-linux-musl.tar.xz
+sudo install syncku-x86_64-unknown-linux-musl/syncku /usr/local/bin/
+syncku --version   # syncku 0.0.1
+```
+
+### Build from source (any platform, Rust 1.75+)
 
 ```bash
 cargo build --release
@@ -33,6 +51,8 @@ syncku ~/notes                 # sync (direct first, relay fallback)
 Copy `~/notes/syncku.json` to the same folder on every other machine — that
 file *is* the shared identity — then run `syncku ~/notes` there too. Each
 machine keeps its own random tag in `.syncku/machine.json`; never copy that.
+Any time, `syncku ~/notes status` shows tracked files, tombstones and
+pending downloads for that folder.
 
 To run forever (e.g. under systemd), set `"idle_timeout_secs": 0` in
 `syncku.json`. The default is to exit after 1 hour without any change.
@@ -189,6 +209,44 @@ Options
   state, so a returning machine reconciles as soon as any holder is online.
 - Tombstones expire after 30 days; a machine offline longer than that could
   bring back a deleted file.
+
+## Running as a service
+
+Set `"idle_timeout_secs": 0` in `syncku.json`, then e.g. with systemd:
+
+```ini
+# /etc/systemd/system/syncku-notes.service
+[Unit]
+Description=syncku sync for ~/notes
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/syncku /home/me/notes
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now syncku-notes.service
+```
+
+Only one syncku instance may sync a given folder at a time (a lock under
+`.syncku/` enforces this). Several folders on one machine each want the
+default direct port 22000; if it is taken syncku falls back to a free
+ephemeral port — set a distinct `"listen"` port (or `"0.0.0.0:0"`) per
+folder if you want predictable port mappings.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| Files never arrive | At least one machine holding the file must be online at transfer time, and clocks should be roughly in sync (versions order by mtime). `syncku <folder> status` shows pending downloads. |
+| No direct connection, always relay | Symmetric NATs can defeat UDP hole punching; relay fallback is by design. Check `listen`/`port_mapping`, or pin a reachable VPS/VPN endpoint in `peers`. |
+| `verify` exits non-zero | It lists `changed:`/`missing:`/`new:` files and exits 1 when the folder differs from the last synced state — re-run it once sync has settled. |
+| `direct listener ... failed ... ephemeral port` warning | The configured listen port is taken (another folder or program). Give each folder its own `listen` port. |
 
 ## Development
 
